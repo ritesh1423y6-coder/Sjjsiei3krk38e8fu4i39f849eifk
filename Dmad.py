@@ -54,7 +54,7 @@ pyrogram.utils.MIN_CHAT_ID = -999999999999
 API_ID = 32598458
 API_HASH = "80a50d56d73c6e2a6d3174c7d9edadc3"
 
-BOT_TOKEN = "YOUR_DM_BOT_TOKEN_HERE"  # Apna DM Bot token yahan daalein
+BOT_TOKEN = "8941105801:AAE-ypc2knGl3fQ9CwtwsLiNUCRP1D1F_L4"  # Apna DM Bot token yahan daalein
 
 OWNER_IDS = [8798465416, 8686340235]  # Primary Owners
 
