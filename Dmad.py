@@ -95,7 +95,7 @@ LOG_CHANNEL_ID = -1005905159782
 # RC English exclusion group link (auto-joined by Monitor Alt)
 RC_GROUP_LINK = "https://t.me/+2PY5iAWv_lBhZGQ8"
 
-# Default random wait between auto DMs (3 to 6 minutes — bot se change ho jayega)
+# Default random wait per alt between auto DMs (3 to 6 minutes — bot se change ho jayega)
 DEFAULT_DM_MIN_DELAY = 180.0
 DEFAULT_DM_MAX_DELAY = 360.0
 
@@ -390,12 +390,12 @@ def _bot_api_sync(method: str, payload: dict):
         headers={"Content-Type": "application/json"}
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         return {"ok": False, "description": e.read().decode("utf-8", errors="ignore")}
     except Exception as e:
-        return {"ok": False, "description": str(e)}
+        return {"ok": False, "description": f"{type(e).__name__}: {e}"}
 
 
 async def bot_api(method: str, payload: dict):
@@ -541,7 +541,7 @@ def get_valid_selected_keys() -> list:
 def delay_label() -> str:
     mn = round(float(data.get("dm_min_delay", DEFAULT_DM_MIN_DELAY)) / 60, 1)
     mx = round(float(data.get("dm_max_delay", DEFAULT_DM_MAX_DELAY)) / 60, 1)
-    return f"{mn}-{mx} min"
+    return f"{mn}-{mx} min/alt"
 
 
 def dashboard_text():
@@ -662,15 +662,15 @@ def auto_msg_menu_text():
     s_alive = "ON" if (sender_task and not sender_task.done()) else "OFF"
 
     return (
-        "<b>AUTO MESSAGE (MONITOR + 1-BY-1 SENDER)</b>\n\n"
+        "<b>AUTO MESSAGE (MONITOR + PER-ALT TIMER)</b>\n\n"
         f"<b>Status:</b> <code>{status}</code> (Watcher: <code>{w_alive}</code> | Sender: <code>{s_alive}</code>)\n"
         f"<b>Monitor Alt (No DM):</b> <b>{w_name}</b>\n"
-        f"<b>Sender Alts (1-by-1):</b> <code>{len(selected)}</code>\n"
+        f"<b>Sender Alts:</b> <code>{len(selected)}</code>\n"
         f"<b>Queued Users in DB:</b> <code>{get_queued_count()}</code>\n"
         f"<b>Monitor Groups:</b> <code>{len(data['monitor_groups'])}</code> | <b>Messages:</b> <code>{len(data['messages'])}</code>\n"
-        f"<b>DM Wait Time:</b> <code>{delay_label()}</code>\n\n"
+        f"<b>Per-Alt Wait Time:</b> <code>{delay_label()}</code>\n\n"
         "1) Pehle <b>Set Monitor Alt</b> se 1 special monitoring alt choose karo.\n"
-        "2) Neeche se <b>Sender Alts</b> select karo jo 1-1 karke DM bhejenge:"
+        "2) Neeche se <b>Sender Alts</b> select karo (har alt 1 DM bhej kar apna timer wait karega):"
     )
 
 
@@ -968,7 +968,7 @@ async def resolve_rc_group_id(ub: Client) -> int | None:
     saved_rc_id = data.get("rc_group_id")
     if saved_rc_id:
         try:
-            member = await asyncio.wait_for(ub.get_chat_member(saved_rc_id, ub.me.id), timeout=15)
+            member = await asyncio.wait_for(ub.get_chat_member(saved_rc_id, ub.me.id), timeout=60)
             if member and member.status not in (enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED):
                 return saved_rc_id
         except FATAL_ACCOUNT_ERRORS as e:
@@ -985,7 +985,7 @@ async def resolve_rc_group_id(ub: Client) -> int | None:
         invite_hash = link.split("joinchat/")[-1].split("?")[0].strip("/")
 
     try:
-        chat = await asyncio.wait_for(ub.join_chat(link), timeout=20)
+        chat = await asyncio.wait_for(ub.join_chat(link), timeout=60)
         if chat and getattr(chat, "id", None):
             data["rc_group_id"] = chat.id
             save_data_bg()
@@ -1013,16 +1013,17 @@ async def resolve_rc_group_id(ub: Client) -> int | None:
         )
         return None
     except Exception as e:
+        err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         await send_alert(
             f"<b>RC English Join Error:</b> {html.escape(ub.me.first_name or 'Alt')} — "
-            f"<code>{html.escape(str(e))}</code>"
+            f"<code>{html.escape(err_detail)}</code>"
         )
 
     if invite_hash:
         try:
             res = await asyncio.wait_for(
                 ub.invoke(raw.functions.messages.CheckChatInvite(hash=invite_hash)),
-                timeout=15
+                timeout=60
             )
             if isinstance(res, raw.types.ChatInviteAlready) and hasattr(res, "chat"):
                 rc_obj = res.chat
@@ -1037,10 +1038,10 @@ async def resolve_rc_group_id(ub: Client) -> int | None:
             await handle_dead_alt(ub, type(e).__name__)
             return None
         except Exception as e:
-            print(f"CheckChatInvite error: {e}")
+            print(f"CheckChatInvite error: {type(e).__name__}: {e}")
 
     try:
-        chat = await asyncio.wait_for(ub.get_chat(link), timeout=15)
+        chat = await asyncio.wait_for(ub.get_chat(link), timeout=60)
         if chat and getattr(chat, "id", None):
             data["rc_group_id"] = chat.id
             save_data_bg()
@@ -1055,12 +1056,12 @@ async def resolve_rc_group_id(ub: Client) -> int | None:
 
 
 async def user_is_in_rc_group(ub: Client, target_user_id: int, rc_group_id: int) -> bool:
-    common = await asyncio.wait_for(ub.get_common_chats(target_user_id), timeout=15)
+    common = await asyncio.wait_for(ub.get_common_chats(target_user_id), timeout=60)
     if any(c.id == rc_group_id for c in common):
         return True
     if len(common) >= 95:
         try:
-            member = await asyncio.wait_for(ub.get_chat_member(rc_group_id, target_user_id), timeout=15)
+            member = await asyncio.wait_for(ub.get_chat_member(rc_group_id, target_user_id), timeout=60)
             if member and member.status not in (enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED):
                 return True
         except Exception:
@@ -1086,14 +1087,14 @@ async def fetch_group_admins(ub: Client, group_uname: str) -> set:
     if cached and (now_mono - cached[1] < ADMIN_CACHE_TTL):
         return cached[0]
 
-    admin_ids = await asyncio.wait_for(_collect_group_admins(ub, group_uname), timeout=25)
+    admin_ids = await asyncio.wait_for(_collect_group_admins(ub, group_uname), timeout=60)
     group_admin_cache[gkey] = (admin_ids, now_mono)
     return admin_ids
 
 
 async def is_user_admin_live(ub: Client, group_uname: str, target_id: int) -> bool:
     try:
-        member = await asyncio.wait_for(ub.get_chat_member(group_uname, target_id), timeout=15)
+        member = await asyncio.wait_for(ub.get_chat_member(group_uname, target_id), timeout=60)
         if member and member.status in (
             enums.ChatMemberStatus.OWNER,
             enums.ChatMemberStatus.ADMINISTRATOR,
@@ -1312,7 +1313,7 @@ async def cb_handler(client, cb: CallbackQuery):
         save_data_bg()
         await edit_ui(chat_id, msg_id, monitor_menu_text(), monitor_menu_kb())
 
-    # --- AUTO MESSAGE (WATCHER + 1-BY-1 SENDER ALTS) ---
+    # --- AUTO MESSAGE (WATCHER + PER-ALT TIMER SENDER) ---
     elif action == "auto_msg_menu":
         user_states.pop(uid, None)
         await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
@@ -1342,7 +1343,7 @@ async def cb_handler(client, cb: CallbackQuery):
         user_states[uid] = "WAITING_DM_DELAY"
         await edit_ui(
             chat_id, msg_id,
-            f"<b>SET DM WAIT TIME</b>\n\n<b>Current Delay:</b> <code>{delay_label()}</code>\n\n"
+            f"<b>SET PER-ALT DM WAIT TIME</b>\n\n<b>Current Delay:</b> <code>{delay_label()}</code>\n\n"
             "Send min and max wait time in <b>minutes</b> (e.g. <code>3 6</code> or <code>2 5</code>):",
             back_kb("auto_msg_menu")
         )
@@ -1751,7 +1752,7 @@ async def input_handler(client, message: Message):
         data["dm_max_delay"] = mx_min * 60.0
         save_data_bg()
         user_states.pop(uid, None)
-        record_event(f"DM Delay updated to {delay_label()}")
+        record_event(f"Per-Alt DM Delay updated to {delay_label()}")
         await send_ui(chat_id, f"<b>DM Delay Updated:</b> <code>{delay_label()}</code>\n\n{auto_msg_menu_text()}", auto_msg_menu_kb())
 
     elif state == "WAITING_MONITOR_GROUPS":
@@ -1814,7 +1815,7 @@ async def send_single_msg(ub: Client, target, text: str, photo_path: str | None)
     if photo_path and os.path.exists(photo_path):
         await asyncio.wait_for(
             ub.send_photo(target, photo_path, caption=text, parse_mode=enums.ParseMode.HTML),
-            timeout=30
+            timeout=60
         )
     elif text:
         await asyncio.wait_for(
@@ -1823,7 +1824,7 @@ async def send_single_msg(ub: Client, target, text: str, photo_path: str | None)
                 parse_mode=enums.ParseMode.HTML,
                 disable_web_page_preview=True
             ),
-            timeout=25
+            timeout=60
         )
 
 
@@ -1898,7 +1899,7 @@ async def monitor_watcher_worker():
                 try:
                     msgs = await asyncio.wait_for(
                         fetch_recent_group_messages(ub, group_uname, limit=25),
-                        timeout=25
+                        timeout=60
                     )
                 except FATAL_ACCOUNT_ERRORS as e:
                     await handle_dead_alt(ub, type(e).__name__)
@@ -1944,7 +1945,6 @@ async def monitor_watcher_worker():
                     ):
                         continue
 
-                    # Sender alts need a username to DM reliably from a different account
                     if not sender.username:
                         continue
 
@@ -2024,11 +2024,11 @@ async def monitor_watcher_worker():
         except FATAL_ACCOUNT_ERRORS as e:
             await handle_dead_alt(ub, type(e).__name__)
         except Exception as e:
-            print(f"Watcher Error: {e}")
+            print(f"Watcher Error: {type(e).__name__}: {e}")
             await sleep_monitor(10)
 
 
-# --- 2. 1-BY-1 SENDER WORKER (READS DB QUEUE & DMs WITH CONFIGURABLE DELAY) ---
+# --- 2. PER-ALT TIMER SENDER WORKER ---
 async def auto_dm_sender_worker():
     global monitor_no_msg_warned
     rr_index = 0
@@ -2047,10 +2047,37 @@ async def auto_dm_sender_worker():
                 await sleep_monitor(20)
                 continue
 
+            # Pick next available sender alt whose personal timer has finished
+            now_mono = time.monotonic()
+            chosen_ub = None
+            chosen_sk = None
+            earliest_ready = None
+
+            for offset in range(len(sender_keys)):
+                idx = (rr_index + offset) % len(sender_keys)
+                sk = sender_keys[idx]
+                ready_at = alt_cooldowns.get(sk, 0.0)
+                if now_mono >= ready_at:
+                    ub = find_userbot_by_key(sk)
+                    if ub and ub in active_userbots:
+                        chosen_ub = ub
+                        chosen_sk = sk
+                        rr_index = (idx + 1) % len(sender_keys)
+                        break
+                else:
+                    if earliest_ready is None or ready_at < earliest_ready:
+                        earliest_ready = ready_at
+
+            if not chosen_ub:
+                # All sender alts are currently waiting on their personal timers
+                wait_rem = max(2.0, min((earliest_ready - now_mono) if earliest_ready else 10.0, 15.0))
+                await sleep_monitor(wait_rem)
+                continue
+
             # Fetch oldest queued user from DB
             doc = await asyncio.to_thread(_fetch_next_queued_user_sync)
             if not doc:
-                await sleep_monitor(10)
+                await sleep_monitor(8)
                 continue
 
             target_id = int(doc["_id"])
@@ -2058,27 +2085,6 @@ async def auto_dm_sender_worker():
             target_name = doc.get("first_name") or target_uname or str(target_id)
             group_uname = doc.get("group") or ""
             dm_target = target_uname if target_uname else target_id
-
-            # Pick next available sender alt (round-robin, skipping cooldowns)
-            now_mono = time.monotonic()
-            chosen_ub = None
-            chosen_sk = None
-            for offset in range(len(sender_keys)):
-                idx = (rr_index + offset) % len(sender_keys)
-                sk = sender_keys[idx]
-                if now_mono < alt_cooldowns.get(sk, 0.0):
-                    continue
-                ub = find_userbot_by_key(sk)
-                if ub and ub in active_userbots:
-                    chosen_ub = ub
-                    chosen_sk = sk
-                    rr_index = (idx + 1) % len(sender_keys)
-                    break
-
-            if not chosen_ub:
-                # All sender alts are on cooldown
-                await sleep_monitor(20)
-                continue
 
             alt_name = chosen_ub.me.first_name if chosen_ub.me and chosen_ub.me.first_name else "SenderAlt"
             alt_id = chosen_ub.me.id if chosen_ub.me else 0
@@ -2100,7 +2106,7 @@ async def auto_dm_sender_worker():
                 # Typing action for human-like behavior
                 try:
                     await chosen_ub.send_chat_action(dm_target, enums.ChatAction.TYPING)
-                    await sleep_monitor(random.uniform(2.5, 4.5))
+                    await sleep_monitor(random.uniform(2.0, 4.0))
                 except FATAL_ACCOUNT_ERRORS + (PeerFlood, FloodWait) + PERMANENT_ERRORS:
                     raise
                 except Exception:
@@ -2129,13 +2135,15 @@ async def auto_dm_sender_worker():
                     mark_monitor_user(target_id, "dm_sent", "ok", alt_id, group_uname, target_uname, target_name)
                     inc_stat("monitor_dm_sent")
                     inc_alt_dm(alt_id, alt_name, "sent")
-                    record_event(f"DM Sent @{target_uname or target_id} via {alt_name} (@{group_uname})")
 
-                    # Wait configured random delay (e.g. 3-6 min) before next DM
+                    # Start THIS alt's personal cooldown timer (other alts can send immediately)
                     mn = float(data.get("dm_min_delay", DEFAULT_DM_MIN_DELAY))
                     mx = float(data.get("dm_max_delay", DEFAULT_DM_MAX_DELAY))
                     wait_s = random.uniform(mn, max(mn, mx))
-                    await sleep_monitor(wait_s)
+                    alt_cooldowns[chosen_sk] = time.monotonic() + wait_s
+
+                    record_event(f"DM Sent @{target_uname or target_id} via {alt_name} (next in {round(wait_s/60, 1)}m)")
+                    await sleep_monitor(random.uniform(2.0, 4.0))
 
             except FATAL_ACCOUNT_ERRORS as e:
                 await handle_dead_alt(chosen_ub, type(e).__name__)
@@ -2178,7 +2186,7 @@ async def auto_dm_sender_worker():
         except asyncio.CancelledError:
             break
         except Exception as e:
-            print(f"Sender Worker Error: {e}")
+            print(f"Sender Worker Error: {type(e).__name__}: {e}")
             await sleep_monitor(10)
 
 
@@ -2206,7 +2214,7 @@ async def start_monitor_system(silent: bool = False):
         await send_alert(
             f"<b>AUTO MESSAGE STARTED</b>\n"
             f"<b>Monitor Alt:</b> {html.escape(w_name)}\n"
-            f"<b>Sender Alts:</b> <code>{s_cnt}</code> (1-by-1)\n"
+            f"<b>Sender Alts:</b> <code>{s_cnt}</code> (Per-Alt Timer)\n"
             f"<b>DM Delay:</b> <code>{delay_label()}</code>\n"
             f"<b>Groups ({len(data['monitor_groups'])}):</b> "
             f"<code>{html.escape(', '.join('@' + g for g in data['monitor_groups'][:10]))}</code>"
