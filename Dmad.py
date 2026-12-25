@@ -262,7 +262,11 @@ async def flush_data_now():
 
 
 def save_data_bg():
-    asyncio.create_task(flush_data_now())
+    try:
+        asyncio.get_running_loop()
+        asyncio.create_task(flush_data_now())
+    except RuntimeError:
+        _save_sync(copy.deepcopy(data))
 
 
 def check_daily_reset():
