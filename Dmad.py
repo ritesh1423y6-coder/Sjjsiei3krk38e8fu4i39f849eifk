@@ -89,15 +89,15 @@ BOT_TOKEN = "8941105801:AAE-ypc2knGl3fQ9CwtwsLiNUCRP1D1F_L4"  # Apna DM Bot toke
 
 OWNER_IDS = [8798465416, 8686340235]  # Primary Owners
 
-# Optional: Set a channel ID (e.g. -1001234567890) for alerts/logs; leave None to notify OWNER_IDS directly
-LOG_CHANNEL_ID = None
+# Default Log Channel ID (Bot se bhi change kar sakte ho)
+LOG_CHANNEL_ID = -1005905159782
 
-# RC English exclusion group link (auto-joined by alts to check profile common groups)
+# RC English exclusion group link (auto-joined by Monitor Alt)
 RC_GROUP_LINK = "https://t.me/+2PY5iAWv_lBhZGQ8"
 
-# Random wait between monitor DMs (1 to 2 minutes)
-DM_MIN_DELAY = 100.0
-DM_MAX_DELAY = 180.0
+# Default random wait between auto DMs (3 to 6 minutes — bot se change ho jayega)
+DEFAULT_DM_MIN_DELAY = 180.0
+DEFAULT_DM_MAX_DELAY = 360.0
 
 # Refresh cached admin/mod/owner lists every 20 minutes
 ADMIN_CACHE_TTL = 1200
@@ -160,6 +160,7 @@ def new_daily_stats():
         "auto_replies": 0,
         "floodwaits": 0,
         "monitor_checked": 0,
+        "monitor_queued": 0,
         "monitor_dm_sent": 0,
         "monitor_dm_failed": 0,
         "monitor_skipped_rc": 0,
@@ -176,13 +177,17 @@ DEFAULT_DATA = {
     "messages": [],  # [{"id": "abcd1234", "text": "...", "photo": None}]
     "auto_reply": "Thank you for messaging! We will get back to you shortly.",
     "pending_job": {
-        "order": [],       # Ordered list of unsent/partial usernames
-        "targets": {},     # {username: [already_sent_msg_ids]}
-        "last_errors": {}  # {username: "last error reason"}
+        "order": [],
+        "targets": {},
+        "last_errors": {}
     },
     "monitor_groups": [],
-    "monitor_selected_keys": [],
+    "monitor_watcher_key": None,     # Special Alt ONLY for monitoring
+    "monitor_selected_keys": [],     # Sender Alts for 1-by-1 Auto DM
     "monitor_running": False,
+    "dm_min_delay": DEFAULT_DM_MIN_DELAY,
+    "dm_max_delay": DEFAULT_DM_MAX_DELAY,
+    "log_channel_id": LOG_CHANNEL_ID,
     "rc_group_id": None,
     "daily_stats": new_daily_stats()
 }
@@ -218,7 +223,6 @@ def load_data():
                 doc["daily_stats"][sk] = copy.deepcopy(sv)
                 changed = True
 
-    # Ensure every saved message has a unique ID (migrates older DB records cleanly)
     for m in doc["messages"]:
         if not m.get("id"):
             m["id"] = uuid.uuid4().hex[:8]
@@ -291,7 +295,7 @@ def load_monitor_seen_cache():
     cache = set()
     try:
         for doc in monitor_users_col.find(
-            {"status": {"$in": ["dm_sent", "rc_skipped", "admin_skipped", "failed_perm", "failed_max"]}},
+            {"status": {"$in": ["queued", "dm_sent", "rc_skipped", "admin_skipped", "failed_perm", "failed_max"]}},
             {"_id": 1}
         ):
             cache.add(int(doc["_id"]))
@@ -300,21 +304,52 @@ def load_monitor_seen_cache():
     return cache
 
 
-def _mark_monitor_user_sync(user_id: int, status: str, reason: str, alt_id: int, group: str):
+def get_queued_count() -> int:
     try:
+        return monitor_users_col.count_documents({"status": "queued"})
+    except Exception:
+        return 0
+
+
+def _mark_monitor_user_sync(
+    user_id: int,
+    status: str,
+    reason: str,
+    alt_id: int,
+    group: str,
+    username: str = "",
+    first_name: str = ""
+):
+    try:
+        update_fields = {
+            "status": status,
+            "reason": reason,
+            "alt_id": alt_id,
+            "group": group,
+            "updated_at": datetime.now(IST).isoformat()
+        }
+        if username:
+            update_fields["username"] = username
+        if first_name:
+            update_fields["first_name"] = first_name
+        if status == "queued":
+            update_fields["queued_at"] = time.time()
+
         monitor_users_col.update_one(
             {"_id": int(user_id)},
-            {"$set": {
-                "status": status,
-                "reason": reason,
-                "alt_id": alt_id,
-                "group": group,
-                "updated_at": datetime.now(IST).isoformat()
-            }},
+            {"$set": update_fields},
             upsert=True
         )
     except Exception as e:
         print(f"Monitor DB mark error: {e}")
+
+
+def _fetch_next_queued_user_sync():
+    try:
+        return monitor_users_col.find_one({"status": "queued"}, sort=[("queued_at", 1)])
+    except Exception as e:
+        print(f"Queue fetch error: {e}")
+        return None
 
 
 check_daily_reset()
@@ -327,21 +362,22 @@ active_userbots = []
 
 monitor_seen_cache = load_monitor_seen_cache()
 monitor_temp_fails = {}      # {user_id: (count, next_retry_monotonic)}
+alt_cooldowns = {}           # {sess_key: cooldown_until_monotonic}
 group_admin_cache = {}       # {group_uname_lower: (set_of_admin_ids, fetched_at_monotonic)}
 warned_admin_skip_groups = set()
-in_progress_users = set()
-monitor_claim_lock = asyncio.Lock()
 dead_alt_lock = asyncio.Lock()
-monitor_tasks = {}           # {sess_key: asyncio.Task}
+
+watcher_task = None
+sender_task = None
 monitor_no_msg_warned = False
-recent_events = deque(maxlen=8)
+recent_events = deque(maxlen=10)
 alert_queue = asyncio.Queue()
 
 # --- MAIN BOT INITIALIZE ---
 dm_bot = Client("dm_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
 
-# --- DIRECT BOT API HELPER (Colored Inline Buttons + Owner Alerts) ---
+# --- DIRECT BOT API HELPER (Colored Inline Buttons + Log Channel) ---
 def _bot_api_sync(method: str, payload: dict):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     req = urllib.request.Request(
@@ -387,13 +423,20 @@ async def edit_ui(chat_id: int, message_id: int, text: str, keyboard: list = Non
     return await bot_api("editMessageText", payload)
 
 
-def record_event(line: str):
-    ts = datetime.now(IST).strftime("%H:%M")
-    recent_events.append(f"[{ts}] {line}")
+def record_event(line: str, push_log: bool = True):
+    """Records recent action and forwards it to Log Channel if configured."""
+    ts = datetime.now(IST).strftime("%H:%M:%S")
+    formatted = f"[{ts}] {line}"
+    recent_events.append(formatted)
+    if push_log and data.get("log_channel_id"):
+        try:
+            alert_queue.put_nowait(f"<b>LOG</b> <code>{html.escape(formatted)}</code>")
+        except Exception:
+            pass
 
 
 async def send_alert(text: str):
-    """Queues important alerts for LOG_CHANNEL_ID (if set) or OWNER_IDS."""
+    """Queues important alerts for Log Channel (if set) or OWNER_IDS."""
     await alert_queue.put(text)
 
 
@@ -401,7 +444,8 @@ async def alert_worker():
     while True:
         text = await alert_queue.get()
         try:
-            targets = [LOG_CHANNEL_ID] if LOG_CHANNEL_ID else list(OWNER_IDS)
+            log_cid = data.get("log_channel_id")
+            targets = [log_cid] if log_cid else list(OWNER_IDS)
             for chat_id in targets:
                 res = await bot_api("sendMessage", {
                     "chat_id": chat_id,
@@ -410,7 +454,7 @@ async def alert_worker():
                     "disable_web_page_preview": True
                 })
                 if not res.get("ok"):
-                    print(f"Alert Error ({chat_id}): {res.get('description')}")
+                    print(f"Alert/Log Error ({chat_id}): {res.get('description')}")
                 await asyncio.sleep(0.35)
         except Exception as e:
             print(f"Alert Worker Error: {e}")
@@ -418,11 +462,24 @@ async def alert_worker():
             alert_queue.task_done()
 
 
-def mark_monitor_user(user_id: int, status: str, reason: str = "", alt_id: int = 0, group: str = ""):
-    if status in ("dm_sent", "rc_skipped", "admin_skipped", "failed_perm", "failed_max"):
+def mark_monitor_user(
+    user_id: int,
+    status: str,
+    reason: str = "",
+    alt_id: int = 0,
+    group: str = "",
+    username: str = "",
+    first_name: str = ""
+):
+    if status in ("queued", "dm_sent", "rc_skipped", "admin_skipped", "failed_perm", "failed_max"):
         monitor_seen_cache.add(int(user_id))
-        monitor_temp_fails.pop(int(user_id), None)
-    asyncio.create_task(asyncio.to_thread(_mark_monitor_user_sync, user_id, status, reason, alt_id, group))
+        if status != "queued":
+            monitor_temp_fails.pop(int(user_id), None)
+    asyncio.create_task(
+        asyncio.to_thread(
+            _mark_monitor_user_sync, user_id, status, reason, alt_id, group, username, first_name
+        )
+    )
 
 
 # --- ADMIN FILTER ---
@@ -434,7 +491,7 @@ def is_admin(_, __, update):
 admin_only = filters.create(is_admin)
 
 
-# --- COLORED INLINE KEYBOARDS (No Emojis) ---
+# --- COLORED INLINE KEYBOARDS ---
 def btn(text: str, callback_data: str = None, style: str = None):
     b = {"text": text}
     if callback_data:
@@ -449,34 +506,57 @@ def pending_count() -> int:
 
 
 def find_userbot_by_key(sk: str):
+    if not sk:
+        return None
     for ub in active_userbots:
         if getattr(ub, "_sess_key", "") == sk:
             return ub
     return None
 
 
+def get_valid_watcher_key() -> str | None:
+    wk = data.get("monitor_watcher_key")
+    if wk and find_userbot_by_key(wk):
+        return wk
+    if wk is not None:
+        data["monitor_watcher_key"] = None
+        save_data_bg()
+    return None
+
+
 def get_valid_selected_keys() -> list:
     active_keys = {getattr(ub, "_sess_key", None) for ub in active_userbots}
-    valid = [k for k in data["monitor_selected_keys"] if k in active_keys]
+    wk = get_valid_watcher_key()
+    valid = [k for k in data["monitor_selected_keys"] if k in active_keys and k != wk]
     if len(valid) != len(data["monitor_selected_keys"]):
         data["monitor_selected_keys"] = valid
         save_data_bg()
     return valid
 
 
+def delay_label() -> str:
+    mn = round(float(data.get("dm_min_delay", DEFAULT_DM_MIN_DELAY)) / 60, 1)
+    mx = round(float(data.get("dm_max_delay", DEFAULT_DM_MAX_DELAY)) / 60, 1)
+    return f"{mn}-{mx} min"
+
+
 def dashboard_text():
     check_daily_reset()
     s = data["daily_stats"]
     mon_status = "RUNNING" if data["monitor_running"] else "STOPPED"
+    log_cid = data.get("log_channel_id")
+    log_str = f"<code>{log_cid}</code>" if log_cid else "<code>OFF (Owner DM)</code>"
     return (
         "<b>DM BOT CONTROL PANEL</b>\n\n"
         f"<b>Logged-in Accounts:</b> <code>{len(active_userbots)}</code>\n"
         f"<b>Saved Messages:</b> <code>{len(data['messages'])}</code>\n"
-        f"<b>Pending / Unsent Users:</b> <code>{pending_count()}</code>\n"
-        f"<b>Monitor Groups:</b> <code>{len(data['monitor_groups'])}</code>\n"
-        f"<b>Today Monitor DMs:</b> <code>{s['monitor_dm_sent']}</code> | "
+        f"<b>Pending Manual Users:</b> <code>{pending_count()}</code>\n"
+        f"<b>Monitor Groups:</b> <code>{len(data['monitor_groups'])}</code> | "
+        f"<b>Queued in DB:</b> <code>{get_queued_count()}</code>\n"
+        f"<b>Today Auto DMs:</b> <code>{s['monitor_dm_sent']}</code> | "
         f"<b>RC Skip:</b> <code>{s['monitor_skipped_rc']}</code> | "
         f"<b>Admin Skip:</b> <code>{s.get('monitor_skipped_admin', 0)}</code>\n"
+        f"<b>DM Delay:</b> <code>{delay_label()}</code> | <b>Log Channel:</b> {log_str}\n"
         f"<b>Monitor Status:</b> <code>{mon_status}</code> | <b>Auto-Reply:</b> <code>{'ON' if data['auto_reply'] else 'OFF'}</code>"
     )
 
@@ -506,8 +586,9 @@ def main_menu_kb():
     ])
     rows.append([
         btn("Auto Reply", callback_data="set_autoreply"),
-        btn("Report", callback_data="open_report")
+        btn("Log Channel", callback_data="set_log_channel", style="primary")
     ])
+    rows.append([btn("Report", callback_data="open_report")])
     return rows
 
 
@@ -547,11 +628,11 @@ def monitor_menu_text():
     rc_status = f"<code>{data['rc_group_id']}</code>" if data.get("rc_group_id") else "<i>Auto-join on start</i>"
     return (
         "<b>GROUP MONITOR SETTINGS</b>\n\n"
-        "<b>Mode:</b> Public groups only (No-join message scan)\n"
+        "<b>Mode:</b> Public groups only (No-join scan by Special Monitor Alt)\n"
         f"<b>RC English Exclusion ID:</b> {rc_status}\n"
-        f"<b>DM Cooldown:</b> <code>{int(DM_MIN_DELAY)}-{int(DM_MAX_DELAY)}s</code> (1-2 min)\n"
+        f"<b>DM Cooldown:</b> <code>{delay_label()}</code>\n"
         f"<b>Monitored Groups ({len(groups)}):</b>\n{g_block}\n\n"
-        "<i>Group owners, admins, mods, RC English members, bots, deleted accounts, and already DM'd users are skipped automatically.</i>"
+        "<i>Monitor Alt kisi ko DM nahi bhejega — sirf check karke valid users ko DB me queue karega.</i>"
     )
 
 
@@ -567,43 +648,59 @@ def monitor_menu_kb():
 
 
 def auto_msg_menu_text():
+    wk = get_valid_watcher_key()
+    w_ub = find_userbot_by_key(wk) if wk else None
+    w_name = html.escape(w_ub.me.first_name or "Alt") if (w_ub and w_ub.me) else "<i>Not Set</i>"
+
     selected = get_valid_selected_keys()
     status = "RUNNING" if data["monitor_running"] else "STOPPED"
-    active_workers = sum(1 for t in monitor_tasks.values() if not t.done())
+    w_alive = "ON" if (watcher_task and not watcher_task.done()) else "OFF"
+    s_alive = "ON" if (sender_task and not sender_task.done()) else "OFF"
+
     return (
-        "<b>AUTO MESSAGE (GROUP MONITOR & DM)</b>\n\n"
-        f"<b>Status:</b> <code>{status}</code>\n"
-        f"<b>Selected Alts:</b> <code>{len(selected)}/{len(active_userbots)}</code>\n"
-        f"<b>Running Workers:</b> <code>{active_workers}</code>\n"
-        f"<b>Monitor Groups:</b> <code>{len(data['monitor_groups'])}</code>\n"
-        f"<b>DM Messages:</b> <code>{len(data['messages'])}</code> (from Set Message)\n"
-        f"<b>DM Delay:</b> <code>{int(DM_MIN_DELAY)}-{int(DM_MAX_DELAY)}s</code> (1-2 min)\n\n"
-        "Select 1 or more alt accounts below, then press <b>Start Monitoring</b>:"
+        "<b>AUTO MESSAGE (MONITOR + 1-BY-1 SENDER)</b>\n\n"
+        f"<b>Status:</b> <code>{status}</code> (Watcher: <code>{w_alive}</code> | Sender: <code>{s_alive}</code>)\n"
+        f"<b>Monitor Alt (No DM):</b> <b>{w_name}</b>\n"
+        f"<b>Sender Alts (1-by-1):</b> <code>{len(selected)}</code>\n"
+        f"<b>Queued Users in DB:</b> <code>{get_queued_count()}</code>\n"
+        f"<b>Monitor Groups:</b> <code>{len(data['monitor_groups'])}</code> | <b>Messages:</b> <code>{len(data['messages'])}</code>\n"
+        f"<b>DM Wait Time:</b> <code>{delay_label()}</code>\n\n"
+        "1) Pehle <b>Set Monitor Alt</b> se 1 special monitoring alt choose karo.\n"
+        "2) Neeche se <b>Sender Alts</b> select karo jo 1-1 karke DM bhejenge:"
     )
 
 
 def auto_msg_menu_kb():
+    wk = get_valid_watcher_key()
     selected = set(get_valid_selected_keys())
-    rows = []
+    rows = [
+        [
+            btn("Set Monitor Alt", callback_data="am_pick_watcher", style="primary"),
+            btn(f"DM Delay ({delay_label()})", callback_data="am_set_delay", style="primary")
+        ]
+    ]
+
     for ub in active_userbots:
         sk = getattr(ub, "_sess_key", "")
         name = (ub.me.first_name or "Alt") if ub.me else "Alt"
         prem = " [P]" if getattr(ub.me, "is_premium", False) else ""
-        if sk in selected:
-            rows.append([btn(f"[SELECTED] {name}{prem}", callback_data=f"am_toggle:{sk}", style="success")])
+        if sk == wk:
+            rows.append([btn(f"[MONITOR ONLY] {name}{prem}", callback_data="am_noop")])
+        elif sk in selected:
+            rows.append([btn(f"[SENDER ON] {name}{prem}", callback_data=f"am_toggle:{sk}", style="success")])
         else:
             rows.append([btn(f"[OFF] {name}{prem}", callback_data=f"am_toggle:{sk}")])
 
     if active_userbots:
         rows.append([
-            btn("Select All", callback_data="am_select_all", style="primary"),
-            btn("Clear Selection", callback_data="am_clear_sel")
+            btn("Select All Senders", callback_data="am_select_all", style="primary"),
+            btn("Clear Senders", callback_data="am_clear_sel")
         ])
 
     if data["monitor_running"]:
-        rows.append([btn("Stop Monitoring", callback_data="am_stop", style="danger")])
+        rows.append([btn("Stop Auto Message", callback_data="am_stop", style="danger")])
     else:
-        rows.append([btn("Start Monitoring", callback_data="am_start", style="success")])
+        rows.append([btn("Start Auto Message", callback_data="am_start", style="success")])
 
     rows.append([
         btn("Monitor Report", callback_data="am_report", style="primary"),
@@ -612,8 +709,22 @@ def auto_msg_menu_kb():
     return rows
 
 
+def watcher_selector_kb():
+    wk = get_valid_watcher_key()
+    rows = []
+    for ub in active_userbots:
+        sk = getattr(ub, "_sess_key", "")
+        name = (ub.me.first_name or "Alt") if ub.me else "Alt"
+        prem = " [P]" if getattr(ub.me, "is_premium", False) else ""
+        if sk == wk:
+            rows.append([btn(f"[CURRENT MONITOR] {name}{prem}", callback_data=f"am_set_watcher:{sk}", style="success")])
+        else:
+            rows.append([btn(f"{name}{prem}", callback_data=f"am_set_watcher:{sk}", style="primary")])
+    rows.append([btn("Back", callback_data="auto_msg_menu")])
+    return rows
+
+
 def account_selector_kb(mode: str = "new"):
-    """Single-account selector keyed by session hash (safe if an alt is auto-removed)."""
     prefix = "retry_via" if mode == "retry" else "send_via"
     rows = []
     for ub in active_userbots:
@@ -639,7 +750,7 @@ def build_report_text():
             f"RC Skip <code>{v.get('skipped_rc', 0)}</code> | Admin Skip <code>{v.get('skipped_admin', 0)}</code>"
             for k, v in list(per_alt.items())[:12]
         )
-        alt_block = f"\n\n<b>Per-Alt Monitor Breakdown:</b>\n{alt_lines}"
+        alt_block = f"\n\n<b>Per-Alt Breakdown:</b>\n{alt_lines}"
     else:
         alt_block = ""
 
@@ -653,6 +764,7 @@ def build_report_text():
         f"<b>Date (IST):</b> <code>{s['date']}</code>\n\n"
         f"<b>Group Monitor & Auto DM:</b>\n"
         f"• Profiles Checked: <code>{s['monitor_checked']}</code>\n"
+        f"• Queued Today: <code>{s.get('monitor_queued', 0)}</code> | Currently in Queue: <code>{get_queued_count()}</code>\n"
         f"• DMs Sent Today: <code>{s['monitor_dm_sent']}</code>\n"
         f"• DM Failures: <code>{s['monitor_dm_failed']}</code> ({dm_rate} success)\n"
         f"• Skipped (In RC English): <code>{s['monitor_skipped_rc']}</code>\n"
@@ -665,7 +777,7 @@ def build_report_text():
         f"• Pending Unsent Users: <code>{pending_count()}</code>\n"
         f"• Auto-Replies Sent: <code>{s['auto_replies']}</code>\n\n"
         f"<b>Accounts & Safety:</b>\n"
-        f"• Active Alts: <code>{len(active_userbots)}</code>\n"
+        f"• Active Alts: <code>{len(active_userbots)}</code> | DM Delay: <code>{delay_label()}</code>\n"
         f"• Dead/Banned Alts Removed: <code>{s['alts_removed']}</code>\n"
         f"• FloodWaits Hit: <code>{s['floodwaits']}</code>\n"
         f"• Monitor Status: <code>{'RUNNING' if data['monitor_running'] else 'STOPPED'}</code>"
@@ -827,10 +939,8 @@ async def handle_dead_alt(ub: Client, reason: str):
             data["sessions"].remove(sess_str)
         if sess_key and sess_key in data["monitor_selected_keys"]:
             data["monitor_selected_keys"].remove(sess_key)
-
-        t = monitor_tasks.pop(sess_key, None) if sess_key else None
-        if t and t is not asyncio.current_task() and not t.done():
-            t.cancel()
+        if sess_key and data.get("monitor_watcher_key") == sess_key:
+            data["monitor_watcher_key"] = None
 
         try:
             await ub.stop()
@@ -839,7 +949,7 @@ async def handle_dead_alt(ub: Client, reason: str):
 
         inc_stat("alts_removed")
         save_data_bg()
-        record_event(f"REMOVED ALT {alt_name} ({reason})")
+        record_event(f"REMOVED ALT {alt_name} ({reason})", push_log=False)
 
         await send_alert(
             f"<b>ALT AUTO-REMOVED (BANNED / DEAD)</b>\n"
@@ -875,7 +985,7 @@ async def resolve_rc_group_id(ub: Client) -> int | None:
         if chat and getattr(chat, "id", None):
             data["rc_group_id"] = chat.id
             save_data_bg()
-            record_event(f"{ub.me.first_name or 'Alt'} joined RC English")
+            record_event(f"{ub.me.first_name or 'Alt'} joined RC English", push_log=False)
             await send_alert(
                 f"<b>RC English Auto-Joined:</b> {html.escape(ub.me.first_name or 'Alt')} "
                 f"(<code>{chat.id}</code>)"
@@ -941,7 +1051,6 @@ async def resolve_rc_group_id(ub: Client) -> int | None:
 
 
 async def user_is_in_rc_group(ub: Client, target_user_id: int, rc_group_id: int) -> bool:
-    """Checks common groups on the target user's profile for RC English."""
     common = await asyncio.wait_for(ub.get_common_chats(target_user_id), timeout=15)
     if any(c.id == rc_group_id for c in common):
         return True
@@ -967,7 +1076,6 @@ async def _collect_group_admins(ub: Client, group_uname: str) -> set:
 
 
 async def fetch_group_admins(ub: Client, group_uname: str) -> set:
-    """Fetches & caches owner/admins/mods of a public group for ADMIN_CACHE_TTL seconds."""
     gkey = group_uname.lower()
     cached = group_admin_cache.get(gkey)
     now_mono = time.monotonic()
@@ -980,7 +1088,6 @@ async def fetch_group_admins(ub: Client, group_uname: str) -> set:
 
 
 async def is_user_admin_live(ub: Client, group_uname: str, target_id: int) -> bool:
-    """Live per-user check to catch newly promoted admins/mods/owner."""
     try:
         member = await asyncio.wait_for(ub.get_chat_member(group_uname, target_id), timeout=15)
         if member and member.status in (
@@ -1049,6 +1156,9 @@ async def cb_handler(client, cb: CallbackQuery):
     except Exception:
         pass
 
+    if action == "am_noop":
+        return
+
     if action == "back_main":
         user_states.pop(uid, None)
         pending_new_targets.pop(uid, None)
@@ -1089,7 +1199,7 @@ async def cb_handler(client, cb: CallbackQuery):
             chat_id, msg_id,
             f"<b>SET MESSAGES</b>\n\n<b>Saved Messages:</b> <code>{len(data['messages'])}</code>\n"
             "You can add 1, 2, 3, or more messages. All saved messages will be sent in order "
-            "for both manual DMs and Auto Message monitoring.",
+            "for both manual DMs and Auto Message.",
             set_msg_menu_kb()
         )
 
@@ -1152,6 +1262,17 @@ async def cb_handler(client, cb: CallbackQuery):
             back_kb("back_main")
         )
 
+    elif action == "set_log_channel":
+        user_states[uid] = "WAITING_LOG_CHANNEL"
+        curr = f"<code>{data['log_channel_id']}</code>" if data.get("log_channel_id") else "<code>OFF</code>"
+        await edit_ui(
+            chat_id, msg_id,
+            f"<b>LOG CHANNEL SETTINGS</b>\n\n<b>Current Log Channel:</b> {curr}\n\n"
+            "Send the Log Channel ID (e.g. <code>-1001234567890</code>) or send <code>off</code> to disable.\n"
+            "<i>Make sure this bot is an Admin in that channel.</i>",
+            back_kb("back_main")
+        )
+
     elif action == "clear_pending":
         data["pending_job"] = {"order": [], "targets": {}, "last_errors": {}}
         save_data_bg()
@@ -1187,57 +1308,83 @@ async def cb_handler(client, cb: CallbackQuery):
         save_data_bg()
         await edit_ui(chat_id, msg_id, monitor_menu_text(), monitor_menu_kb())
 
-    # --- AUTO MESSAGE (MULTI-SELECT ALT MONITORING) ---
+    # --- AUTO MESSAGE (WATCHER + 1-BY-1 SENDER ALTS) ---
     elif action == "auto_msg_menu":
         user_states.pop(uid, None)
         await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
 
+    elif action == "am_pick_watcher":
+        if not active_userbots:
+            return await edit_ui(chat_id, msg_id, "<b>No accounts logged in.</b>", main_menu_kb())
+        await edit_ui(
+            chat_id, msg_id,
+            "<b>SELECT MONITOR ALT (NO DM)</b>\n\n"
+            "Choose 1 special alt account. Yeh alt sirf groups monitor karega aur valid users ko DB me daalega (kisi ko msg nahi bhejega):",
+            watcher_selector_kb()
+        )
+
+    elif action.startswith("am_set_watcher:"):
+        sk = action.split(":", 1)[1]
+        if find_userbot_by_key(sk):
+            data["monitor_watcher_key"] = sk
+            if sk in data["monitor_selected_keys"]:
+                data["monitor_selected_keys"].remove(sk)
+            save_data_bg()
+            if data["monitor_running"]:
+                await restart_watcher_only()
+        await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
+
+    elif action == "am_set_delay":
+        user_states[uid] = "WAITING_DM_DELAY"
+        await edit_ui(
+            chat_id, msg_id,
+            f"<b>SET DM WAIT TIME</b>\n\n<b>Current Delay:</b> <code>{delay_label()}</code>\n\n"
+            "Send min and max wait time in <b>minutes</b> (e.g. <code>3 6</code> or <code>2 5</code>):",
+            back_kb("auto_msg_menu")
+        )
+
     elif action.startswith("am_toggle:"):
         sk = action.split(":", 1)[1]
-        ub = find_userbot_by_key(sk)
-        if not ub:
+        if sk == get_valid_watcher_key() or not find_userbot_by_key(sk):
             return await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
 
         if sk in data["monitor_selected_keys"]:
             data["monitor_selected_keys"].remove(sk)
-            t = monitor_tasks.pop(sk, None)
-            if t and not t.done():
-                t.cancel()
         else:
             data["monitor_selected_keys"].append(sk)
-            if data["monitor_running"]:
-                existing = monitor_tasks.get(sk)
-                if not existing or existing.done():
-                    monitor_tasks[sk] = asyncio.create_task(monitor_alt_worker(ub))
         save_data_bg()
         await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
 
     elif action == "am_select_all":
+        wk = get_valid_watcher_key()
         data["monitor_selected_keys"] = [
-            getattr(ub, "_sess_key", "") for ub in active_userbots if getattr(ub, "_sess_key", "")
+            getattr(ub, "_sess_key", "")
+            for ub in active_userbots
+            if getattr(ub, "_sess_key", "") and getattr(ub, "_sess_key", "") != wk
         ]
         save_data_bg()
-        if data["monitor_running"]:
-            await start_monitor_workers(silent=True)
         await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
 
     elif action == "am_clear_sel":
         data["monitor_selected_keys"] = []
         save_data_bg()
-        for sk in list(monitor_tasks.keys()):
-            t = monitor_tasks.pop(sk, None)
-            if t and not t.done():
-                t.cancel()
         await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
 
     elif action == "am_start":
+        wk = get_valid_watcher_key()
         selected = get_valid_selected_keys()
         if not active_userbots:
             return await edit_ui(chat_id, msg_id, "<b>No accounts logged in.</b>\nPlease login first.", main_menu_kb())
+        if not wk:
+            return await edit_ui(
+                chat_id, msg_id,
+                "<b>Pehle 1 Monitor Alt select karo (Set Monitor Alt).</b>\n\n" + auto_msg_menu_text(),
+                auto_msg_menu_kb()
+            )
         if not selected:
             return await edit_ui(
                 chat_id, msg_id,
-                "<b>Select at least 1 alt account first.</b>\n\n" + auto_msg_menu_text(),
+                "<b>Kam se kam 1 Sender Alt select karo jo DM bhejega.</b>\n\n" + auto_msg_menu_text(),
                 auto_msg_menu_kb()
             )
         if not data["monitor_groups"]:
@@ -1257,11 +1404,11 @@ async def cb_handler(client, cb: CallbackQuery):
         monitor_no_msg_warned = False
         data["monitor_running"] = True
         save_data_bg()
-        await start_monitor_workers()
+        await start_monitor_system()
         await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
 
     elif action == "am_stop":
-        await stop_monitor_workers()
+        await stop_monitor_system()
         await edit_ui(chat_id, msg_id, auto_msg_menu_text(), auto_msg_menu_kb())
 
     elif action == "am_report":
@@ -1541,6 +1688,68 @@ async def input_handler(client, message: Message):
         user_states.pop(uid, None)
         await send_ui(chat_id, status_msg, main_menu_kb())
 
+    elif state == "WAITING_LOG_CHANNEL":
+        if not message.text:
+            return await send_ui(chat_id, "<b>Please send a Channel ID or 'off'.</b>", back_kb("back_main"))
+        txt = message.text.strip().lower()
+        if txt == "off":
+            data["log_channel_id"] = None
+            save_data_bg()
+            user_states.pop(uid, None)
+            return await send_ui(chat_id, "<b>Log Channel Disabled.</b> Alerts will go to Owners.", main_menu_kb())
+
+        try:
+            cid = int(message.text.strip())
+        except ValueError:
+            return await send_ui(
+                chat_id,
+                "<b>Invalid ID.</b> Send a numeric channel ID like <code>-1001234567890</code> or <code>off</code>:",
+                back_kb("back_main")
+            )
+
+        test_res = await bot_api("sendMessage", {
+            "chat_id": cid,
+            "text": "<b>Log Channel Connected!</b> All bot actions will now be logged here.",
+            "parse_mode": "HTML"
+        })
+        if not test_res.get("ok"):
+            return await send_ui(
+                chat_id,
+                f"<b>Failed to send test message:</b> <code>{html.escape(str(test_res.get('description')))}</code>\n"
+                "Make sure bot is Admin in that channel and try again:",
+                back_kb("back_main")
+            )
+
+        data["log_channel_id"] = cid
+        save_data_bg()
+        user_states.pop(uid, None)
+        await send_ui(chat_id, f"<b>Log Channel Set:</b> <code>{cid}</code>", main_menu_kb())
+
+    elif state == "WAITING_DM_DELAY":
+        if not message.text:
+            return await send_ui(chat_id, "<b>Send two numbers in minutes (e.g. 3 6).</b>", back_kb("auto_msg_menu"))
+        nums = re.findall(r"\d+(?:\.\d+)?", message.text)
+        if len(nums) < 2:
+            return await send_ui(
+                chat_id,
+                "<b>Invalid format.</b> Send min and max minutes like <code>2 5</code> or <code>3 6</code>:",
+                back_kb("auto_msg_menu")
+            )
+        mn_min = float(nums[0])
+        mx_min = float(nums[1])
+        if mn_min <= 0 or mx_min < mn_min or mx_min > 120:
+            return await send_ui(
+                chat_id,
+                "<b>Invalid range.</b> Min must be > 0 and Max >= Min (max 120 min). Try again:",
+                back_kb("auto_msg_menu")
+            )
+        data["dm_min_delay"] = mn_min * 60.0
+        data["dm_max_delay"] = mx_min * 60.0
+        save_data_bg()
+        user_states.pop(uid, None)
+        record_event(f"DM Delay updated to {delay_label()}")
+        await send_ui(chat_id, f"<b>DM Delay Updated:</b> <code>{delay_label()}</code>\n\n{auto_msg_menu_text()}", auto_msg_menu_kb())
+
     elif state == "WAITING_MONITOR_GROUPS":
         if not message.text:
             return await send_ui(chat_id, "<b>Please send public group links or usernames.</b>", back_kb("mon_menu"))
@@ -1614,7 +1823,7 @@ async def send_single_msg(ub: Client, target, text: str, photo_path: str | None)
         )
 
 
-# --- GROUP MONITOR & HUMAN-LIKE AUTO DM ENGINE ---
+# --- 1. SPECIAL MONITOR ALT WORKER (NO DMs — ONLY CHECKS & QUEUES TO DB) ---
 async def fetch_recent_group_messages(ub: Client, group_uname: str, limit: int = 25):
     msgs = []
     async for m in ub.get_chat_history(group_uname, limit=limit):
@@ -1622,58 +1831,31 @@ async def fetch_recent_group_messages(ub: Client, group_uname: str, limit: int =
     return msgs
 
 
-async def monitor_alt_worker(ub: Client):
-    global monitor_no_msg_warned
-    sk = getattr(ub, "_sess_key", "")
-    alt_name = ub.me.first_name if ub.me and ub.me.first_name else "Alt"
-    alt_id = ub.me.id if ub.me else 0
-    is_prem = bool(getattr(ub.me, "is_premium", False))
+async def monitor_watcher_worker():
+    last_msg_id = {}  # {group_uname_lower: int}
 
-    alt_last_msg_id = {}  # {group_uname_lower: int}
-    peer_flood_until = 0.0
+    while data["monitor_running"]:
+        wk = get_valid_watcher_key()
+        ub = find_userbot_by_key(wk) if wk else None
+        if not ub:
+            await send_alert("<b>Monitor Watcher Paused:</b> Monitor Alt is missing or removed. Please select a new Monitor Alt.")
+            await sleep_monitor(30)
+            continue
 
-    # Ensure alt is joined in RC English so common-group checks work
-    rc_group_id = await resolve_rc_group_id(ub)
-    if ub not in active_userbots:
-        return
-    if not rc_group_id:
-        await send_alert(
-            f"<b>Monitor Warning:</b> <b>{html.escape(alt_name)}</b> could not verify/join RC English yet. "
-            "It will retry before checking profiles."
-        )
+        alt_name = ub.me.first_name if ub.me and ub.me.first_name else "MonitorAlt"
+        alt_id = ub.me.id if ub.me else 0
 
-    while data["monitor_running"] and ub in active_userbots:
         try:
-            if time.monotonic() < peer_flood_until:
-                await sleep_monitor(20)
+            rc_group_id = await resolve_rc_group_id(ub)
+            if ub not in active_userbots:
                 continue
-
             if not rc_group_id:
-                rc_group_id = await resolve_rc_group_id(ub)
-                if ub not in active_userbots:
-                    return
-                if not rc_group_id:
-                    await sleep_monitor(45)
-                    continue
+                await sleep_monitor(45)
+                continue
 
             groups = list(data["monitor_groups"])
             if not groups:
                 await sleep_monitor(15)
-                continue
-
-            msg_snapshot = copy.deepcopy(data["messages"])
-            prepared = []
-            for m in msg_snapshot:
-                p_path = await ensure_photo(m) if m.get("photo") else None
-                txt = format_text(m.get("text") or "", is_prem)
-                if txt or (p_path and os.path.exists(p_path)):
-                    prepared.append({"text": txt, "photo_path": p_path})
-
-            if not prepared:
-                if not monitor_no_msg_warned:
-                    monitor_no_msg_warned = True
-                    await send_alert("<b>Monitor Paused:</b> No text/photo saved in Set Message.")
-                await sleep_monitor(20)
                 continue
 
             own_ids = set(OWNER_IDS) | set(data["admins"])
@@ -1681,41 +1863,34 @@ async def monitor_alt_worker(ub: Client):
                 if other.me and other.me.id:
                     own_ids.add(other.me.id)
 
-            hit_peer_flood = False
-
             for group_uname in groups:
-                if not data["monitor_running"] or ub not in active_userbots:
+                if not data["monitor_running"] or ub not in active_userbots or get_valid_watcher_key() != wk:
                     break
 
                 gkey = group_uname.lower()
 
-                # 1. Load & cache group owner/admins/mods (never DM them)
+                # 1. Load & cache group admins
                 try:
                     admin_ids = await fetch_group_admins(ub, group_uname)
                 except FATAL_ACCOUNT_ERRORS as e:
                     await handle_dead_alt(ub, type(e).__name__)
-                    return
+                    break
                 except FloodWait as e:
                     inc_stat("floodwaits")
-                    record_event(f"FloodWait {e.value}s reading admins @{group_uname}")
+                    record_event(f"Watcher FloodWait {e.value}s admins @{group_uname}")
                     await sleep_monitor(min(e.value + 2, 180))
                     continue
                 except PRIVATE_CHAT_ERRORS + (UsernameNotOccupied, UsernameInvalid) + CHAT_ADMIN_REQUIRED_ERRORS as e:
                     if gkey not in warned_admin_skip_groups:
                         warned_admin_skip_groups.add(gkey)
                         record_event(f"Admin list skip @{group_uname} ({type(e).__name__})")
-                        await send_alert(
-                            f"<b>Monitor Group Skipped</b> <code>@{html.escape(group_uname)}</code>: "
-                            f"Cannot verify group admins/owner (<code>{type(e).__name__}</code>). "
-                            "Skipped to avoid messaging admins."
-                        )
                     continue
                 except Exception as e:
                     record_event(f"Admin read err @{group_uname}: {type(e).__name__}")
                     await sleep_monitor(3)
                     continue
 
-                # 2. Open public group history WITHOUT joining
+                # 2. Scan public group messages without joining
                 try:
                     msgs = await asyncio.wait_for(
                         fetch_recent_group_messages(ub, group_uname, limit=25),
@@ -1723,18 +1898,14 @@ async def monitor_alt_worker(ub: Client):
                     )
                 except FATAL_ACCOUNT_ERRORS as e:
                     await handle_dead_alt(ub, type(e).__name__)
-                    return
+                    break
                 except FloodWait as e:
                     inc_stat("floodwaits")
-                    record_event(f"FloodWait {e.value}s reading @{group_uname}")
+                    record_event(f"Watcher FloodWait {e.value}s reading @{group_uname}")
                     await sleep_monitor(min(e.value + 2, 180))
                     continue
                 except PRIVATE_CHAT_ERRORS + (UsernameNotOccupied, UsernameInvalid) as e:
                     record_event(f"Skip @{group_uname} ({type(e).__name__})")
-                    await send_alert(
-                        f"<b>Monitor Skip Group</b> <code>@{html.escape(group_uname)}</code>: "
-                        f"Cannot read without joining (<code>{type(e).__name__}</code>)."
-                    )
                     continue
                 except Exception as e:
                     record_event(f"Read err @{group_uname}: {type(e).__name__}")
@@ -1745,17 +1916,17 @@ async def monitor_alt_worker(ub: Client):
                     await sleep_monitor(random.uniform(2.5, 4.5))
                     continue
 
-                last_seen = alt_last_msg_id.get(gkey, 0)
+                last_seen = last_msg_id.get(gkey, 0)
                 max_id = max(m.id for m in msgs)
-                alt_last_msg_id[gkey] = max_id
+                last_msg_id[gkey] = max_id
 
-                candidates = []
                 batch_seen = set()
-                now_mono = time.monotonic()
                 for m in msgs:
+                    if not data["monitor_running"] or ub not in active_userbots:
+                        break
                     if last_seen > 0 and m.id <= last_seen:
                         continue
-                    sender = m.from_user  # Anonymous admins (sender_chat) automatically have from_user=None
+                    sender = m.from_user
                     if not sender:
                         continue
                     if (
@@ -1768,244 +1939,291 @@ async def monitor_alt_worker(ub: Client):
                         or sender.id in batch_seen
                     ):
                         continue
-                    tf = monitor_temp_fails.get(sender.id)
-                    if tf and now_mono < tf[1]:
+
+                    # Sender alts need a username to DM reliably from a different account
+                    if not sender.username:
                         continue
+
                     batch_seen.add(sender.id)
-                    candidates.append((sender.id, sender.first_name or "User"))
+                    target_id = sender.id
+                    target_uname = sender.username
+                    target_name = sender.first_name or "User"
 
-                for target_id, target_name in candidates:
-                    if not data["monitor_running"] or ub not in active_userbots:
-                        break
+                    # 3. Cached admin check
+                    if target_id in admin_ids:
+                        mark_monitor_user(target_id, "admin_skipped", "group_admin", alt_id, group_uname, target_uname, target_name)
+                        inc_stat("monitor_skipped_admin")
+                        inc_alt_dm(alt_id, alt_name, "skipped_admin")
+                        record_event(f"Admin Skip @{target_uname} (@{group_uname})")
+                        continue
 
-                    async with monitor_claim_lock:
-                        if target_id in monitor_seen_cache or target_id in in_progress_users:
-                            continue
-                        in_progress_users.add(target_id)
-
+                    # 4. Live admin check
+                    await sleep_monitor(random.uniform(1.0, 2.5))
                     try:
-                        # 3. Skip cached group owner/admins/mods immediately
-                        if target_id in admin_ids:
-                            mark_monitor_user(target_id, "admin_skipped", "group_admin_mod_owner", alt_id, group_uname)
-                            inc_stat("monitor_skipped_admin")
-                            inc_alt_dm(alt_id, alt_name, "skipped_admin")
-                            record_event(f"Admin Skip {target_name} (@{group_uname})")
-                            continue
-
-                        # 4. Human-like pause + live admin/mod/owner verification (catches recent promotions)
-                        await sleep_monitor(random.uniform(1.5, 3.0))
-                        if not data["monitor_running"] or ub not in active_userbots:
-                            break
-
-                        try:
-                            is_adm = await is_user_admin_live(ub, group_uname, target_id)
-                        except FATAL_ACCOUNT_ERRORS as e:
-                            await handle_dead_alt(ub, type(e).__name__)
-                            return
-                        except FloodWait as e:
-                            inc_stat("floodwaits")
-                            record_event(f"FloodWait {e.value}s admin check")
-                            await sleep_monitor(min(e.value + 2, 180))
-                            continue
-                        except CHAT_ADMIN_REQUIRED_ERRORS:
-                            # Cached admin_ids from step 1 already succeeded, so use that safely
-                            is_adm = False
-                        except Exception as e:
-                            record_event(f"Admin verify err {target_id}: {type(e).__name__}")
-                            continue
-
-                        if is_adm:
-                            admin_ids.add(target_id)
-                            mark_monitor_user(target_id, "admin_skipped", "group_admin_mod_owner", alt_id, group_uname)
-                            inc_stat("monitor_skipped_admin")
-                            inc_alt_dm(alt_id, alt_name, "skipped_admin")
-                            record_event(f"Admin Skip {target_name} (@{group_uname})")
-                            continue
-
-                        # 5. Human-like pause before opening profile
-                        await sleep_monitor(random.uniform(2.5, 5.0))
-                        if not data["monitor_running"] or ub not in active_userbots:
-                            break
-
-                        # 6. Check RC English common group on user's profile
-                        try:
-                            is_in_rc = await user_is_in_rc_group(ub, target_id, rc_group_id)
-                        except FATAL_ACCOUNT_ERRORS as e:
-                            await handle_dead_alt(ub, type(e).__name__)
-                            return
-                        except FloodWait as e:
-                            inc_stat("floodwaits")
-                            record_event(f"FloodWait {e.value}s profile check")
-                            await sleep_monitor(min(e.value + 2, 180))
-                            continue
-                        except Exception as e:
-                            # Never DM blindly if RC English check failed
-                            record_event(f"RC check err {target_id}: {type(e).__name__}")
-                            continue
-
-                        inc_stat("monitor_checked")
-
-                        if is_in_rc:
-                            mark_monitor_user(target_id, "rc_skipped", "in_rc_english", alt_id, group_uname)
-                            inc_stat("monitor_skipped_rc")
-                            inc_alt_dm(alt_id, alt_name, "skipped_rc")
-                            record_event(f"RC Skip {target_name} (@{group_uname})")
-                            await sleep_monitor(random.uniform(1.5, 3.0))
-                            continue
-
-                        # 7. Human-like pause & typing indicator before sending DM
-                        await sleep_monitor(random.uniform(3.0, 6.0))
-                        if not data["monitor_running"] or ub not in active_userbots:
-                            break
-
-                        try:
-                            await ub.send_chat_action(target_id, enums.ChatAction.TYPING)
-                            await sleep_monitor(random.uniform(2.5, 4.5))
-                        except FATAL_ACCOUNT_ERRORS as e:
-                            raise e
-                        except (PeerFlood, FloodWait) + PERMANENT_ERRORS as e:
-                            raise e
-                        except Exception:
-                            pass
-
-                        # 8. Send ALL configured messages from Set Message in order
-                        sent_count_for_user = 0
-                        for m_idx, pm in enumerate(prepared, start=1):
-                            if not data["monitor_running"] or ub not in active_userbots:
-                                break
-                            delivered = False
-                            for attempt in range(1, 3):
-                                try:
-                                    await send_single_msg(ub, target_id, pm["text"], pm["photo_path"])
-                                    sent_count_for_user += 1
-                                    delivered = True
-                                    break
-                                except FATAL_ACCOUNT_ERRORS + (PeerFlood, FloodWait) + PERMANENT_ERRORS:
-                                    raise
-                                except (asyncio.TimeoutError, OSError, ConnectionError, RPCError):
-                                    if attempt < 2:
-                                        await sleep_monitor(2.5)
-                                        continue
-                                    raise
-                            if delivered and m_idx < len(prepared):
-                                await sleep_monitor(random.uniform(0.8, 1.4))
-
-                        if sent_count_for_user == len(prepared):
-                            mark_monitor_user(target_id, "dm_sent", "ok", alt_id, group_uname)
-                            inc_stat("monitor_dm_sent")
-                            inc_alt_dm(alt_id, alt_name, "sent")
-                            record_event(f"DM Sent {target_name} via {alt_name} (@{group_uname})")
-                            # 1 to 2 minute human-like cooldown between DMs
-                            await sleep_monitor(random.uniform(DM_MIN_DELAY, DM_MAX_DELAY))
-
+                        is_adm = await is_user_admin_live(ub, group_uname, target_id)
                     except FATAL_ACCOUNT_ERRORS as e:
                         await handle_dead_alt(ub, type(e).__name__)
-                        return
-
-                    except PeerFlood:
-                        inc_stat("monitor_dm_failed")
-                        inc_alt_dm(alt_id, alt_name, "failed")
-                        peer_flood_until = time.monotonic() + 1800  # 30-min cooldown
-                        hit_peer_flood = True
-                        record_event(f"PeerFlood 30m cooldown on {alt_name}")
-                        await send_alert(
-                            f"<b>PeerFlood Cooldown (30m):</b> <b>{html.escape(alt_name)}</b> "
-                            "hit Telegram DM limit. Temporarily paused (not deleted)."
-                        )
                         break
-
                     except FloodWait as e:
                         inc_stat("floodwaits")
-                        wait_sec = e.value
-                        record_event(f"Monitor FloodWait {wait_sec}s on {alt_name}")
-                        if wait_sec > 300:
-                            peer_flood_until = time.monotonic() + min(wait_sec + 5, 3600)
-                            hit_peer_flood = True
-                            await send_alert(
-                                f"<b>Long FloodWait ({wait_sec}s):</b> <b>{html.escape(alt_name)}</b> paused."
-                            )
-                            break
-                        await sleep_monitor(wait_sec + 2)
+                        record_event(f"Watcher FloodWait {e.value}s admin verify")
+                        await sleep_monitor(min(e.value + 2, 180))
+                        continue
+                    except CHAT_ADMIN_REQUIRED_ERRORS:
+                        is_adm = False
+                    except Exception:
+                        continue
 
-                    except PERMANENT_ERRORS as e:
-                        err_name = type(e).__name__
-                        mark_monitor_user(target_id, "failed_perm", err_name, alt_id, group_uname)
-                        inc_stat("monitor_dm_failed")
-                        inc_alt_dm(alt_id, alt_name, "failed")
-                        record_event(f"DM PermFail {target_name}: {err_name}")
+                    if is_adm:
+                        admin_ids.add(target_id)
+                        mark_monitor_user(target_id, "admin_skipped", "group_admin", alt_id, group_uname, target_uname, target_name)
+                        inc_stat("monitor_skipped_admin")
+                        inc_alt_dm(alt_id, alt_name, "skipped_admin")
+                        record_event(f"Admin Skip @{target_uname} (@{group_uname})")
+                        continue
 
-                    except Exception as e:
-                        err_name = type(e).__name__
-                        prev_cnt = monitor_temp_fails.get(target_id, (0, 0))[0] + 1
-                        if prev_cnt >= 3:
-                            mark_monitor_user(target_id, "failed_max", err_name, alt_id, group_uname)
-                        else:
-                            monitor_temp_fails[target_id] = (prev_cnt, time.monotonic() + 300)
-                        inc_stat("monitor_dm_failed")
-                        inc_alt_dm(alt_id, alt_name, "failed")
-                        record_event(f"DM TempErr {target_name}: {err_name}")
+                    # 5. RC English common group check
+                    await sleep_monitor(random.uniform(1.5, 3.0))
+                    try:
+                        is_in_rc = await user_is_in_rc_group(ub, target_id, rc_group_id)
+                    except FATAL_ACCOUNT_ERRORS as e:
+                        await handle_dead_alt(ub, type(e).__name__)
+                        break
+                    except FloodWait as e:
+                        inc_stat("floodwaits")
+                        record_event(f"Watcher FloodWait {e.value}s RC check")
+                        await sleep_monitor(min(e.value + 2, 180))
+                        continue
+                    except Exception:
+                        continue
 
-                    finally:
-                        async with monitor_claim_lock:
-                            in_progress_users.discard(target_id)
+                    inc_stat("monitor_checked")
 
-                if hit_peer_flood:
-                    break
+                    if is_in_rc:
+                        mark_monitor_user(target_id, "rc_skipped", "in_rc_english", alt_id, group_uname, target_uname, target_name)
+                        inc_stat("monitor_skipped_rc")
+                        inc_alt_dm(alt_id, alt_name, "skipped_rc")
+                        record_event(f"RC Skip @{target_uname} (@{group_uname})")
+                        continue
 
-                await sleep_monitor(random.uniform(3.0, 6.0))
+                    # 6. Passed all checks -> Save to DB Queue for Sender Alts
+                    mark_monitor_user(target_id, "queued", "ready_for_dm", alt_id, group_uname, target_uname, target_name)
+                    inc_stat("monitor_queued")
+                    record_event(f"Queued @{target_uname} from @{group_uname}")
 
-            # Pause between full poll cycles across monitored groups
-            await sleep_monitor(random.uniform(20.0, 35.0))
+                await sleep_monitor(random.uniform(3.0, 5.0))
+
+            await sleep_monitor(random.uniform(15.0, 25.0))
 
         except asyncio.CancelledError:
             break
         except FATAL_ACCOUNT_ERRORS as e:
             await handle_dead_alt(ub, type(e).__name__)
-            return
         except Exception as e:
-            print(f"Monitor Worker Error ({alt_name}): {e}")
+            print(f"Watcher Error: {e}")
             await sleep_monitor(10)
 
-    if monitor_tasks.get(sk) is asyncio.current_task():
-        monitor_tasks.pop(sk, None)
+
+# --- 2. 1-BY-1 SENDER WORKER (READS DB QUEUE & DMs WITH CONFIGURABLE DELAY) ---
+async def auto_dm_sender_worker():
+    global monitor_no_msg_warned
+    rr_index = 0
+
+    while data["monitor_running"]:
+        try:
+            sender_keys = get_valid_selected_keys()
+            if not sender_keys:
+                await sleep_monitor(15)
+                continue
+
+            if not data["messages"]:
+                if not monitor_no_msg_warned:
+                    monitor_no_msg_warned = True
+                    await send_alert("<b>Auto Sender Paused:</b> No text/photo saved in Set Message.")
+                await sleep_monitor(20)
+                continue
+
+            # Fetch oldest queued user from DB
+            doc = await asyncio.to_thread(_fetch_next_queued_user_sync)
+            if not doc:
+                await sleep_monitor(10)
+                continue
+
+            target_id = int(doc["_id"])
+            target_uname = doc.get("username") or ""
+            target_name = doc.get("first_name") or target_uname or str(target_id)
+            group_uname = doc.get("group") or ""
+            dm_target = target_uname if target_uname else target_id
+
+            # Pick next available sender alt (round-robin, skipping cooldowns)
+            now_mono = time.monotonic()
+            chosen_ub = None
+            chosen_sk = None
+            for offset in range(len(sender_keys)):
+                idx = (rr_index + offset) % len(sender_keys)
+                sk = sender_keys[idx]
+                if now_mono < alt_cooldowns.get(sk, 0.0):
+                    continue
+                ub = find_userbot_by_key(sk)
+                if ub and ub in active_userbots:
+                    chosen_ub = ub
+                    chosen_sk = sk
+                    rr_index = (idx + 1) % len(sender_keys)
+                    break
+
+            if not chosen_ub:
+                # All sender alts are on cooldown
+                await sleep_monitor(20)
+                continue
+
+            alt_name = chosen_ub.me.first_name if chosen_ub.me and chosen_ub.me.first_name else "SenderAlt"
+            alt_id = chosen_ub.me.id if chosen_ub.me else 0
+            is_prem = bool(getattr(chosen_ub.me, "is_premium", False))
+
+            msg_snapshot = copy.deepcopy(data["messages"])
+            prepared = []
+            for m in msg_snapshot:
+                p_path = await ensure_photo(m) if m.get("photo") else None
+                txt = format_text(m.get("text") or "", is_prem)
+                if txt or (p_path and os.path.exists(p_path)):
+                    prepared.append({"text": txt, "photo_path": p_path})
+
+            if not prepared:
+                await sleep_monitor(20)
+                continue
+
+            try:
+                # Typing action for human-like behavior
+                try:
+                    await chosen_ub.send_chat_action(dm_target, enums.ChatAction.TYPING)
+                    await sleep_monitor(random.uniform(2.5, 4.5))
+                except FATAL_ACCOUNT_ERRORS + (PeerFlood, FloodWait) + PERMANENT_ERRORS:
+                    raise
+                except Exception:
+                    pass
+
+                sent_count = 0
+                for m_idx, pm in enumerate(prepared, start=1):
+                    if not data["monitor_running"] or chosen_ub not in active_userbots:
+                        break
+                    for attempt in range(1, 3):
+                        try:
+                            await send_single_msg(chosen_ub, dm_target, pm["text"], pm["photo_path"])
+                            sent_count += 1
+                            break
+                        except FATAL_ACCOUNT_ERRORS + (PeerFlood, FloodWait) + PERMANENT_ERRORS:
+                            raise
+                        except (asyncio.TimeoutError, OSError, ConnectionError, RPCError):
+                            if attempt < 2:
+                                await sleep_monitor(2.5)
+                                continue
+                            raise
+                    if m_idx < len(prepared):
+                        await sleep_monitor(random.uniform(1.0, 2.0))
+
+                if sent_count == len(prepared):
+                    mark_monitor_user(target_id, "dm_sent", "ok", alt_id, group_uname, target_uname, target_name)
+                    inc_stat("monitor_dm_sent")
+                    inc_alt_dm(alt_id, alt_name, "sent")
+                    record_event(f"DM Sent @{target_uname or target_id} via {alt_name} (@{group_uname})")
+
+                    # Wait configured random delay (e.g. 3-6 min) before next DM
+                    mn = float(data.get("dm_min_delay", DEFAULT_DM_MIN_DELAY))
+                    mx = float(data.get("dm_max_delay", DEFAULT_DM_MAX_DELAY))
+                    wait_s = random.uniform(mn, max(mn, mx))
+                    await sleep_monitor(wait_s)
+
+            except FATAL_ACCOUNT_ERRORS as e:
+                await handle_dead_alt(chosen_ub, type(e).__name__)
+
+            except PeerFlood:
+                inc_stat("monitor_dm_failed")
+                inc_alt_dm(alt_id, alt_name, "failed")
+                alt_cooldowns[chosen_sk] = time.monotonic() + 1800  # 30-min cooldown
+                record_event(f"PeerFlood 30m cooldown on {alt_name}", push_log=False)
+                await send_alert(
+                    f"<b>PeerFlood Cooldown (30m):</b> <b>{html.escape(alt_name)}</b> "
+                    "hit Telegram DM limit. Switching to next alt."
+                )
+
+            except FloodWait as e:
+                inc_stat("floodwaits")
+                wait_sec = e.value
+                alt_cooldowns[chosen_sk] = time.monotonic() + min(wait_sec + 5, 3600)
+                record_event(f"Sender FloodWait {wait_sec}s on {alt_name}")
+
+            except PERMANENT_ERRORS as e:
+                err_name = type(e).__name__
+                mark_monitor_user(target_id, "failed_perm", err_name, alt_id, group_uname, target_uname, target_name)
+                inc_stat("monitor_dm_failed")
+                inc_alt_dm(alt_id, alt_name, "failed")
+                record_event(f"DM PermFail @{target_uname or target_id}: {err_name}")
+
+            except Exception as e:
+                err_name = type(e).__name__
+                prev_cnt = monitor_temp_fails.get(target_id, (0, 0))[0] + 1
+                if prev_cnt >= 3:
+                    mark_monitor_user(target_id, "failed_max", err_name, alt_id, group_uname, target_uname, target_name)
+                else:
+                    monitor_temp_fails[target_id] = (prev_cnt, time.monotonic() + 300)
+                inc_stat("monitor_dm_failed")
+                inc_alt_dm(alt_id, alt_name, "failed")
+                record_event(f"DM TempErr @{target_uname or target_id}: {err_name}")
+                await sleep_monitor(5)
+
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"Sender Worker Error: {e}")
+            await sleep_monitor(10)
 
 
-async def start_monitor_workers(silent: bool = False):
-    selected = set(get_valid_selected_keys())
-    started_names = []
-    for ub in list(active_userbots):
-        sk = getattr(ub, "_sess_key", "")
-        if sk not in selected:
-            continue
-        existing = monitor_tasks.get(sk)
-        if existing and not existing.done():
-            continue
-        monitor_tasks[sk] = asyncio.create_task(monitor_alt_worker(ub))
-        started_names.append(ub.me.first_name or "Alt")
+async def restart_watcher_only():
+    global watcher_task
+    if watcher_task and not watcher_task.done():
+        watcher_task.cancel()
+    if data["monitor_running"] and get_valid_watcher_key():
+        watcher_task = asyncio.create_task(monitor_watcher_worker())
 
-    if started_names and not silent:
-        record_event(f"Monitor started ({len(started_names)} alt(s))")
+
+async def start_monitor_system(silent: bool = False):
+    global watcher_task, sender_task
+    if not watcher_task or watcher_task.done():
+        watcher_task = asyncio.create_task(monitor_watcher_worker())
+    if not sender_task or sender_task.done():
+        sender_task = asyncio.create_task(auto_dm_sender_worker())
+
+    if not silent:
+        wk = get_valid_watcher_key()
+        w_ub = find_userbot_by_key(wk) if wk else None
+        w_name = w_ub.me.first_name if (w_ub and w_ub.me) else "MonitorAlt"
+        s_cnt = len(get_valid_selected_keys())
+        record_event(f"Auto Message Started (Watcher: {w_name} | Senders: {s_cnt} | Delay: {delay_label()})", push_log=False)
         await send_alert(
-            f"<b>GROUP MONITOR STARTED</b>\n"
-            f"<b>Alts ({len(started_names)}):</b> {html.escape(', '.join(started_names))}\n"
+            f"<b>AUTO MESSAGE STARTED</b>\n"
+            f"<b>Monitor Alt:</b> {html.escape(w_name)}\n"
+            f"<b>Sender Alts:</b> <code>{s_cnt}</code> (1-by-1)\n"
+            f"<b>DM Delay:</b> <code>{delay_label()}</code>\n"
             f"<b>Groups ({len(data['monitor_groups'])}):</b> "
             f"<code>{html.escape(', '.join('@' + g for g in data['monitor_groups'][:10]))}</code>"
         )
 
 
-async def stop_monitor_workers():
+async def stop_monitor_system():
+    global watcher_task, sender_task
     data["monitor_running"] = False
     save_data_bg()
-    tasks = list(monitor_tasks.values())
-    monitor_tasks.clear()
-    for t in tasks:
-        if not t.done():
-            t.cancel()
-    record_event("Monitor stopped by Admin")
-    await send_alert("<b>GROUP MONITOR STOPPED</b> by Admin.")
+    if watcher_task and not watcher_task.done():
+        watcher_task.cancel()
+    if sender_task and not sender_task.done():
+        sender_task.cancel()
+    watcher_task = None
+    sender_task = None
+    record_event("Auto Message Stopped by Admin", push_log=False)
+    await send_alert("<b>AUTO MESSAGE STOPPED</b> by Admin.")
 
 
-# --- SINGLE-ACCOUNT PER-MESSAGE RETRY DM ENGINE ---
+# --- SINGLE-ACCOUNT PER-MESSAGE RETRY DM ENGINE (MANUAL) ---
 async def execute_single_account_dm(
     uid: int,
     chat_id: int,
@@ -2300,9 +2518,11 @@ async def main():
                 data["sessions"].remove(sess)
             if sk in data["monitor_selected_keys"]:
                 data["monitor_selected_keys"].remove(sk)
+            if data.get("monitor_watcher_key") == sk:
+                data["monitor_watcher_key"] = None
             inc_stat("alts_removed")
             save_data_bg()
-            record_event(f"Startup removed dead alt ({type(e).__name__})")
+            record_event(f"Startup removed dead alt ({type(e).__name__})", push_log=False)
             await send_alert(
                 f"<b>ALT AUTO-REMOVED ON STARTUP</b>\n"
                 f"<b>Reason:</b> <code>{type(e).__name__}</code>"
@@ -2311,7 +2531,7 @@ async def main():
             print(f"Session start error: {e}")
 
     if data.get("monitor_running") and active_userbots and data.get("monitor_groups"):
-        await start_monitor_workers()
+        await start_monitor_system(silent=True)
 
     print("DM Bot is running smoothly...")
     await idle()
