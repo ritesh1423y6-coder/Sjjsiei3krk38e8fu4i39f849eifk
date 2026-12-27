@@ -2469,7 +2469,7 @@ async def monitor_watcher_worker():
             await sleep_monitor(10)
 
 
-# --- 2. PER-ALT TIMER SENDER WORKER (FULL MULTI-MESSAGE + PARTIAL RETRY) ---
+# --- 2. PER-ALT TIMER SENDER WORKER (FULL MULTI-MESSAGE + PARTIAL RETRY + LIMIT LOGS) ---
 async def auto_dm_sender_worker():
     global monitor_no_msg_warned
     rr_index = 0
@@ -2627,7 +2627,13 @@ async def auto_dm_sender_worker():
                 )
                 cooldown = 1800 if STRICT_PEER_FLOOD_COOLDOWN else random.uniform(45, 90)
                 alt_cooldowns[chosen_sk] = time.monotonic() + cooldown
-                record_event(f"PeerFlood soft-rotate ({int(cooldown)}s) on {alt_name}", push_log=False)
+                record_event(f"PeerFlood ({int(cooldown)}s) on {alt_name}", push_log=True)
+                await send_alert(
+                    f"<b>ACCOUNT LIMIT (PeerFlood)</b>\n"
+                    f"<b>Account:</b> {html.escape(alt_name)} (<code>{alt_id}</code>)\n"
+                    f"<b>Target:</b> @{html.escape(target_uname or str(target_id))}\n"
+                    f"<b>Action:</b> {int(cooldown)}s cooldown, switching to next alt."
+                )
 
             except FloodWait as e:
                 inc_stat("floodwaits")
@@ -2839,6 +2845,11 @@ async def execute_single_account_dm(
                         data["pending_job"]["last_errors"][username] = reason
                         limited_reason = f"FloodWait ({wait_sec}s)"
                         retry_sample.append(f"@{username} ({reason})")
+                        await send_alert(
+                            f"<b>MANUAL DM LIMIT (FloodWait)</b>\n"
+                            f"<b>Account:</b> {acc_label} (<code>{alt_id}</code>)\n"
+                            f"<b>Wait:</b> <code>{wait_sec}s</code> on @{html.escape(username)}"
+                        )
                         stop_all = True
                         break
 
@@ -2852,6 +2863,11 @@ async def execute_single_account_dm(
                         data["pending_job"]["last_errors"][username] = reason
                         limited_reason = "PeerFlood (Saved to Pending — use Retry Unsent or switch alt)"
                         retry_sample.append(f"@{username} ({reason})")
+                        await send_alert(
+                            f"<b>MANUAL DM LIMIT (PeerFlood)</b>\n"
+                            f"<b>Account:</b> {acc_label} (<code>{alt_id}</code>)\n"
+                            f"<b>Stopped At:</b> @{html.escape(username)} (Msg #{msg_idx})"
+                        )
                         stop_all = True
                         break
 
