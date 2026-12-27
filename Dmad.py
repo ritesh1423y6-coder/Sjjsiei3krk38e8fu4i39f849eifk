@@ -179,7 +179,7 @@ DEFAULT_DATA = {
     "admins": list(OWNER_IDS),
     "sessions": [],
     "messages": [],  # [{"id": "abcd1234", "text": "...", "photo": None}]
-    "alert_message": None,  # {"id": "alrt1234", "text": "...", "photo": None}
+    "alert_message": None,  # {"id": "alert_...", "text": "...", "photo": None}
     "auto_reply": "Thank you for messaging! We will get back to you shortly.",
     "pending_job": {
         "order": [],
@@ -598,10 +598,15 @@ def get_valid_watcher_key() -> str | None:
 
 
 def get_valid_selected_keys() -> list:
-    active_keys = {getattr(ub, "_sess_key", None) for ub in active_userbots}
+    active_map = {getattr(ub, "_sess_key", None): ub for ub in active_userbots if getattr(ub, "_sess_key", None)}
     wk = get_valid_watcher_key()
-    valid = [k for k in data["monitor_selected_keys"] if k in active_keys and k != wk]
-    if len(valid) != len(data["monitor_selected_keys"]):
+    seen = set()
+    valid = []
+    for k in data.get("monitor_selected_keys", []):
+        if k in active_map and k != wk and k not in seen:
+            seen.add(k)
+            valid.append(k)
+    if valid != data.get("monitor_selected_keys", []):
         data["monitor_selected_keys"] = valid
         save_data_bg()
     return valid
@@ -1251,6 +1256,66 @@ async def report_cmd(client, message: Message):
     await send_ui(message.chat.id, build_report_text(), back_kb("back_main"))
 
 
+@dm_bot.on_message(filters.command("alts") & admin_only)
+async def alts_cmd(client, message: Message):
+    now_mono = time.monotonic()
+    wk = get_valid_watcher_key() or data.get("monitor_watcher_key")
+    selected_raw = list(data.get("monitor_selected_keys") or [])
+    selected_set = set(selected_raw)
+
+    active_keys = set()
+    active_lines = []
+    for ub in active_userbots:
+        sk = getattr(ub, "_sess_key", "") or "missing_key"
+        active_keys.add(sk)
+        me = getattr(ub, "me", None)
+        name = html.escape((me.first_name if me else None) or "Alt")
+        uid_alt = me.id if me else 0
+        prem = " [P]" if getattr(me, "is_premium", False) else ""
+
+        if sk == wk:
+            role = "WATCHER"
+        elif sk in selected_set:
+            role = "SENDER"
+        else:
+            role = "IDLE"
+
+        ready_at = alt_cooldowns.get(sk, 0.0)
+        rem = ready_at - now_mono
+        cd_str = f"cd {rem:.1f}s" if rem > 0 else "ready"
+
+        active_lines.append(
+            f"• <b>{name}</b>{prem} (<code>{uid_alt}</code>)\n"
+            f"  key: <code>{html.escape(sk)}</code> | role: <code>{role}</code> | {cd_str}"
+        )
+
+    stale_selected = [k for k in selected_raw if k not in active_keys]
+    stale_cooldowns = [
+        f"<code>{html.escape(k)}</code> ({max(0.0, v - now_mono):.1f}s)"
+        for k, v in alt_cooldowns.items()
+        if k not in active_keys and v > now_mono
+    ]
+
+    text = (
+        "<b>ACTIVE USERBOTS & KEYS</b>\n\n"
+        f"<b>Watcher Key:</b> <code>{html.escape(wk or 'NONE')}</code>\n"
+        f"<b>Selected Sender Keys ({len(selected_raw)}):</b>\n"
+        + ("\n".join(f"• <code>{html.escape(k)}</code>" for k in selected_raw) if selected_raw else "<i>None</i>")
+        + "\n\n<b>Active Instances:</b>\n"
+        + ("\n".join(active_lines) if active_lines else "<i>No active userbots</i>")
+    )
+
+    if stale_selected:
+        text += (
+            "\n\n<b>Stale Selected Keys (not in active_userbots):</b>\n"
+            + "\n".join(f"• <code>{html.escape(k)}</code>" for k in stale_selected)
+        )
+    if stale_cooldowns:
+        text += "\n\n<b>Orphan Cooldowns:</b> " + ", ".join(stale_cooldowns)
+
+    await send_ui(message.chat.id, text, back_kb("back_main"))
+
+
 @dm_bot.on_message(filters.command("addadmin") & admin_only)
 async def add_admin_cmd(client, message: Message):
     parts = message.text.split()
@@ -1770,7 +1835,7 @@ async def cb_handler(client, cb: CallbackQuery):
 
 
 # --- INPUT HANDLER ---
-@dm_bot.on_message(filters.private & admin_only & ~filters.command(["start", "addadmin", "removeadmin", "report"]))
+@dm_bot.on_message(filters.private & admin_only & ~filters.command(["start", "addadmin", "removeadmin", "report", "alts"]))
 async def input_handler(client, message: Message):
     uid = message.from_user.id
     chat_id = message.chat.id
@@ -2428,23 +2493,30 @@ async def auto_dm_sender_worker():
             chosen_ub = None
             chosen_sk = None
             earliest_ready = None
+            skipped_debug = []
 
             for offset in range(len(sender_keys)):
                 idx = (rr_index + offset) % len(sender_keys)
                 sk = sender_keys[idx]
                 ready_at = alt_cooldowns.get(sk, 0.0)
+                ub = find_userbot_by_key(sk)
+                alt_label = ub.me.first_name if (ub and ub.me) else sk[:6]
+                if not ub or ub not in active_userbots:
+                    skipped_debug.append(f"{alt_label}:inactive")
+                    continue
                 if now_mono >= ready_at:
-                    ub = find_userbot_by_key(sk)
-                    if ub and ub in active_userbots:
-                        chosen_ub = ub
-                        chosen_sk = sk
-                        rr_index = (idx + 1) % len(sender_keys)
-                        break
-                else:
-                    if earliest_ready is None or ready_at < earliest_ready:
-                        earliest_ready = ready_at
+                    chosen_ub = ub
+                    chosen_sk = sk
+                    rr_index = (idx + 1) % len(sender_keys)
+                    break
+                rem = round(ready_at - now_mono, 1)
+                skipped_debug.append(f"{alt_label}:cd({rem}s)")
+                if earliest_ready is None or ready_at < earliest_ready:
+                    earliest_ready = ready_at
 
             if not chosen_ub:
+                if skipped_debug:
+                    record_event(f"Sender wait -> {', '.join(skipped_debug)}", push_log=False)
                 wait_rem = max(2.0, min((earliest_ready - now_mono) if earliest_ready else 10.0, 15.0))
                 await sleep_monitor(wait_rem)
                 continue
@@ -2500,7 +2572,6 @@ async def auto_dm_sender_worker():
                         try:
                             await send_single_msg(chosen_ub, dm_target, pm["text"], pm["photo_path"])
                             sent_msg_ids.append(pm["id"])
-                            # Save partial progress immediately so next retry resumes from next message
                             mark_monitor_user(
                                 target_id, "queued", f"partial_{len(sent_msg_ids)}/{len(prepared)}",
                                 alt_id, group_uname, target_uname, target_name,
@@ -2540,7 +2611,6 @@ async def auto_dm_sender_worker():
                     )
                     await sleep_monitor(random.uniform(2.0, 4.0))
                 else:
-                    # Keep in queue so remaining messages get sent next cycle
                     mark_monitor_user(
                         target_id, "queued", f"pending_{len(sent_msg_ids)}/{len(prepared)}",
                         alt_id, group_uname, target_uname, target_name,
@@ -2551,7 +2621,6 @@ async def auto_dm_sender_worker():
                 await handle_dead_alt(chosen_ub, type(e).__name__)
 
             except PeerFlood:
-                # Keep user queued (including partial progress) and softly rotate to next alt
                 mark_monitor_user(
                     target_id, "queued", "peerflood_retry", alt_id, group_uname,
                     target_uname, target_name, sent_msg_ids=sent_msg_ids, requeue_delay=10.0
