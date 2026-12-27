@@ -99,6 +99,9 @@ RC_GROUP_LINK = "https://t.me/+2PY5iAWv_lBhZGQ8"
 DEFAULT_DM_MIN_DELAY = 180.0
 DEFAULT_DM_MAX_DELAY = 360.0
 
+# False = Soft rotation (45-90s) instead of locking alt for 30 mins on PeerFlood
+STRICT_PEER_FLOOD_COOLDOWN = False
+
 # Refresh cached admin/mod/owner lists every 20 minutes
 ADMIN_CACHE_TTL = 1200
 
@@ -149,6 +152,7 @@ mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
 db = mongo_client["dm_bot_db"]
 config_col = db["dm_config"]
 monitor_users_col = db["monitor_users"]
+dm_recipients_col = db["dm_recipients"]
 
 
 def new_daily_stats():
@@ -175,6 +179,7 @@ DEFAULT_DATA = {
     "admins": list(OWNER_IDS),
     "sessions": [],
     "messages": [],  # [{"id": "abcd1234", "text": "...", "photo": None}]
+    "alert_message": None,  # {"id": "alrt1234", "text": "...", "photo": None}
     "auto_reply": "Thank you for messaging! We will get back to you shortly.",
     "pending_job": {
         "order": [],
@@ -227,6 +232,10 @@ def load_data():
         if not m.get("id"):
             m["id"] = uuid.uuid4().hex[:8]
             changed = True
+
+    if isinstance(doc.get("alert_message"), dict) and not doc["alert_message"].get("id"):
+        doc["alert_message"]["id"] = "alert_" + uuid.uuid4().hex[:6]
+        changed = True
 
     for oid in OWNER_IDS:
         if oid not in doc["admins"]:
@@ -295,6 +304,53 @@ def inc_alt_dm(alt_id: int, alt_name: str, field: str = "sent"):
     save_data_bg()
 
 
+def _record_dm_recipient_sync(alt_id: int, alt_name: str, user_id: int = None, username: str = "", source: str = "auto"):
+    try:
+        clean_uname = (username or "").lstrip("@").strip().lower()
+        if user_id:
+            doc_filter = {"alt_id": int(alt_id), "user_id": int(user_id)}
+        elif clean_uname:
+            doc_filter = {"alt_id": int(alt_id), "username": clean_uname}
+        else:
+            return
+
+        payload = {
+            "alt_id": int(alt_id),
+            "alt_name": alt_name or "Alt",
+            "source": source,
+            "updated_at": datetime.now(IST).isoformat()
+        }
+        if user_id:
+            payload["user_id"] = int(user_id)
+        if clean_uname:
+            payload["username"] = clean_uname
+
+        dm_recipients_col.update_one(doc_filter, {"$set": payload}, upsert=True)
+    except Exception as e:
+        print(f"DM recipient record error: {e}")
+
+
+def record_dm_recipient(alt_id: int, alt_name: str, user_id: int = None, username: str = "", source: str = "auto"):
+    asyncio.create_task(
+        asyncio.to_thread(_record_dm_recipient_sync, alt_id, alt_name, user_id, username, source)
+    )
+
+
+def get_dm_recipient_count_for_alts(alt_ids: list) -> int:
+    if not alt_ids:
+        return 0
+    try:
+        docs = list(dm_recipients_col.find({"alt_id": {"$in": [int(x) for x in alt_ids]}}, {"user_id": 1, "username": 1}))
+        unique_targets = set()
+        for d in docs:
+            t = d.get("user_id") or d.get("username")
+            if t:
+                unique_targets.add(str(t).lower())
+        return len(unique_targets)
+    except Exception:
+        return 0
+
+
 def load_monitor_seen_cache():
     cache = set()
     try:
@@ -322,7 +378,9 @@ def _mark_monitor_user_sync(
     alt_id: int,
     group: str,
     username: str = "",
-    first_name: str = ""
+    first_name: str = "",
+    sent_msg_ids: list = None,
+    requeue_delay: float = 0.0
 ):
     try:
         update_fields = {
@@ -336,8 +394,10 @@ def _mark_monitor_user_sync(
             update_fields["username"] = username
         if first_name:
             update_fields["first_name"] = first_name
+        if sent_msg_ids is not None:
+            update_fields["sent_msg_ids"] = list(sent_msg_ids)
         if status == "queued":
-            update_fields["queued_at"] = time.time()
+            update_fields["queued_at"] = time.time() + max(0.0, requeue_delay)
 
         monitor_users_col.update_one(
             {"_id": int(user_id)},
@@ -350,7 +410,11 @@ def _mark_monitor_user_sync(
 
 def _fetch_next_queued_user_sync():
     try:
-        return monitor_users_col.find_one({"status": "queued"}, sort=[("queued_at", 1)])
+        now_ts = time.time()
+        return monitor_users_col.find_one(
+            {"status": "queued", "queued_at": {"$lte": now_ts}},
+            sort=[("queued_at", 1)]
+        )
     except Exception as e:
         print(f"Queue fetch error: {e}")
         return None
@@ -362,6 +426,8 @@ user_states = {}
 login_temp = {}
 pending_new_targets = {}     # {admin_id: ["user1", "user2", ...]}
 running_jobs = {}            # {admin_id: {"stop": False, "task": asyncio.Task}}
+alert_running_jobs = {}      # {admin_id: {"stop": False, "task": asyncio.Task}}
+alert_selected_keys = {}     # {admin_id: set(sess_key)}
 active_userbots = []
 
 monitor_seen_cache = load_monitor_seen_cache()
@@ -473,7 +539,9 @@ def mark_monitor_user(
     alt_id: int = 0,
     group: str = "",
     username: str = "",
-    first_name: str = ""
+    first_name: str = "",
+    sent_msg_ids: list = None,
+    requeue_delay: float = 0.0
 ):
     if status in ("queued", "dm_sent", "rc_skipped", "admin_skipped", "failed_perm", "failed_max"):
         monitor_seen_cache.add(int(user_id))
@@ -481,7 +549,8 @@ def mark_monitor_user(
             monitor_temp_fails.pop(int(user_id), None)
     asyncio.create_task(
         asyncio.to_thread(
-            _mark_monitor_user_sync, user_id, status, reason, alt_id, group, username, first_name
+            _mark_monitor_user_sync,
+            user_id, status, reason, alt_id, group, username, first_name, sent_msg_ids, requeue_delay
         )
     )
 
@@ -589,10 +658,13 @@ def main_menu_kb():
         mon_btn
     ])
     rows.append([
-        btn("Auto Reply", callback_data="set_autoreply"),
-        btn("Log Channel", callback_data="set_log_channel", style="primary")
+        btn("Alert", callback_data="alert_menu", style="danger"),
+        btn("Auto Reply", callback_data="set_autoreply")
     ])
-    rows.append([btn("Report", callback_data="open_report")])
+    rows.append([
+        btn("Log Channel", callback_data="set_log_channel", style="primary"),
+        btn("Report", callback_data="open_report")
+    ])
     return rows
 
 
@@ -618,6 +690,63 @@ def set_msg_menu_kb():
         rows.append([btn("Clear All Messages", callback_data="clear_msgs", style="danger")])
     rows.append([btn("Back", callback_data="back_main")])
     return rows
+
+
+# --- ALERT BROADCAST MENU & KEYBOARDS ---
+def alert_menu_text(uid: int):
+    selected = alert_selected_keys.setdefault(uid, set())
+    valid_keys = {getattr(ub, "_sess_key", "") for ub in active_userbots}
+    selected.intersection_update(valid_keys)
+
+    selected_alt_ids = []
+    for sk in selected:
+        ub = find_userbot_by_key(sk)
+        if ub and ub.me and ub.me.id:
+            selected_alt_ids.append(int(ub.me.id))
+
+    matched_users = get_dm_recipient_count_for_alts(selected_alt_ids)
+    has_alert_msg = "SET" if data.get("alert_message") else "NOT SET"
+
+    return (
+        "<b>ALERT BROADCAST (JOIN MESSAGE)</b>\n\n"
+        f"<b>Selected Alts:</b> <code>{len(selected_alt_ids)}</code>\n"
+        f"<b>DM'd Users Found (Selected Alts):</b> <code>{matched_users}</code>\n"
+        f"<b>Alert Join Message:</b> <code>{has_alert_msg}</code>\n\n"
+        "1) Neeche se wo Alt accounts select karo jinke DM kiye hue users ko alert bhejna hai.\n"
+        "2) <b>Set Alert Msg</b> se join message set karo (ek baar set karne ke baad saved rahega).\n"
+        "3) <b>Send Alert</b> dabao — bot un sabhi DM'd users ko join alert bhej dega:"
+    )
+
+
+def alert_menu_kb(uid: int):
+    selected = alert_selected_keys.setdefault(uid, set())
+    rows = []
+    for ub in active_userbots:
+        sk = getattr(ub, "_sess_key", "")
+        name = (ub.me.first_name or "Alt") if ub.me else "Alt"
+        prem = " [P]" if getattr(ub.me, "is_premium", False) else ""
+        if sk in selected:
+            rows.append([btn(f"[SELECTED] {name}{prem}", callback_data=f"al_toggle:{sk}", style="success")])
+        else:
+            rows.append([btn(f"[OFF] {name}{prem}", callback_data=f"al_toggle:{sk}")])
+
+    if active_userbots:
+        rows.append([
+            btn("Select All", callback_data="al_select_all", style="primary"),
+            btn("Clear Selection", callback_data="al_clear")
+        ])
+
+    rows.append([
+        btn("Set Alert Msg", callback_data="al_set_msg", style="primary"),
+        btn("Preview Alert", callback_data="al_preview")
+    ])
+    rows.append([btn("Send Alert", callback_data="al_send", style="success")])
+    rows.append([btn("Back", callback_data="back_main")])
+    return rows
+
+
+def stop_alert_kb(uid: int):
+    return [[btn("Stop Alert", callback_data=f"stop_alert:{uid}", style="danger")]]
 
 
 def monitor_menu_text():
@@ -670,7 +799,7 @@ def auto_msg_menu_text():
         f"<b>Monitor Groups:</b> <code>{len(data['monitor_groups'])}</code> | <b>Messages:</b> <code>{len(data['messages'])}</code>\n"
         f"<b>Per-Alt Wait Time:</b> <code>{delay_label()}</code>\n\n"
         "1) Pehle <b>Set Monitor Alt</b> se 1 special monitoring alt choose karo.\n"
-        "2) Neeche se <b>Sender Alts</b> select karo (har alt 1 DM bhej kar apna timer wait karega):"
+        "2) Neeche se <b>Sender Alts</b> select karo (har alt saare saved messages bhej kar apna timer wait karega):"
     )
 
 
@@ -1257,6 +1386,115 @@ async def cb_handler(client, cb: CallbackQuery):
                     disable_web_page_preview=True
                 )
 
+    # --- ALERT BROADCAST HANDLERS ---
+    elif action == "alert_menu":
+        user_states.pop(uid, None)
+        if uid in alert_running_jobs:
+            return await edit_ui(
+                chat_id, msg_id,
+                "<b>An Alert broadcast is already running.</b>",
+                stop_alert_kb(uid)
+            )
+        await edit_ui(chat_id, msg_id, alert_menu_text(uid), alert_menu_kb(uid))
+
+    elif action.startswith("al_toggle:"):
+        sk = action.split(":", 1)[1]
+        sel = alert_selected_keys.setdefault(uid, set())
+        if sk in sel:
+            sel.remove(sk)
+        elif find_userbot_by_key(sk):
+            sel.add(sk)
+        await edit_ui(chat_id, msg_id, alert_menu_text(uid), alert_menu_kb(uid))
+
+    elif action == "al_select_all":
+        alert_selected_keys[uid] = {
+            getattr(ub, "_sess_key", "") for ub in active_userbots if getattr(ub, "_sess_key", "")
+        }
+        await edit_ui(chat_id, msg_id, alert_menu_text(uid), alert_menu_kb(uid))
+
+    elif action == "al_clear":
+        alert_selected_keys[uid] = set()
+        await edit_ui(chat_id, msg_id, alert_menu_text(uid), alert_menu_kb(uid))
+
+    elif action == "al_set_msg":
+        user_states[uid] = "WAITING_ALERT_MSG"
+        await edit_ui(
+            chat_id, msg_id,
+            "<b>SET ALERT JOIN MESSAGE</b>\n\n"
+            "Send the Join / Alert message (Text or Photo with caption). "
+            "Yeh message select kiye gaye alts ke sabhi DM'd users ko jayega:",
+            back_kb("alert_menu")
+        )
+
+    elif action == "al_preview":
+        am = data.get("alert_message")
+        if not am:
+            return await send_ui(chat_id, "<b>No Alert Message set yet.</b>", alert_menu_kb(uid))
+        if am.get("photo"):
+            await client.send_photo(
+                chat_id, am["photo"], caption=am.get("text") or "",
+                parse_mode=enums.ParseMode.HTML
+            )
+        elif am.get("text"):
+            await client.send_message(
+                chat_id, am["text"],
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=True
+            )
+
+    elif action.startswith("stop_alert:"):
+        target_uid = int(action.split(":")[1])
+        job = alert_running_jobs.get(target_uid)
+        if job:
+            job["stop"] = True
+            await edit_ui(chat_id, msg_id, "<b>Stopping Alert broadcast...</b>")
+
+    elif action == "al_send":
+        if uid in alert_running_jobs:
+            return await edit_ui(
+                chat_id, msg_id,
+                "<b>An Alert broadcast is already running.</b>",
+                stop_alert_kb(uid)
+            )
+        selected = list(alert_selected_keys.get(uid, set()))
+        if not selected:
+            return await edit_ui(
+                chat_id, msg_id,
+                "<b>Kam se kam 1 Alt account select karo!</b>\n\n" + alert_menu_text(uid),
+                alert_menu_kb(uid)
+            )
+        if not data.get("alert_message"):
+            return await edit_ui(
+                chat_id, msg_id,
+                "<b>Pehle Set Alert Msg se join message set karo!</b>\n\n" + alert_menu_text(uid),
+                alert_menu_kb(uid)
+            )
+
+        selected_alt_ids = []
+        selected_alt_names = []
+        for sk in selected:
+            ub = find_userbot_by_key(sk)
+            if ub and ub.me and ub.me.id:
+                selected_alt_ids.append(int(ub.me.id))
+                selected_alt_names.append(ub.me.first_name or "Alt")
+
+        if not selected_alt_ids:
+            return await edit_ui(chat_id, msg_id, "<b>Selected alts are not active.</b>", alert_menu_kb(uid))
+
+        job_state = {"stop": False}
+        alert_running_jobs[uid] = job_state
+        await edit_ui(
+            chat_id, msg_id,
+            "<b>PREPARING ALERT BROADCAST...</b>\n\n"
+            f"<b>Selected Alts:</b> {html.escape(', '.join(selected_alt_names))}\n"
+            "Checking DM'd users in database...",
+            stop_alert_kb(uid)
+        )
+        task = asyncio.create_task(
+            execute_alert_broadcast(uid, chat_id, msg_id, selected_alt_ids, selected_alt_names, job_state)
+        )
+        job_state["task"] = task
+
     elif action == "set_autoreply":
         user_states[uid] = "WAITING_AUTOREPLY"
         curr_ar = html.escape(data["auto_reply"]) if data["auto_reply"] else "OFF"
@@ -1680,6 +1918,35 @@ async def input_handler(client, message: Message):
             set_msg_menu_kb()
         )
 
+    elif state == "WAITING_ALERT_MSG":
+        old_alert = data.get("alert_message")
+        if isinstance(old_alert, dict) and old_alert.get("photo"):
+            remove_photo_file(old_alert["id"])
+
+        msg_id = "alert_" + uuid.uuid4().hex[:6]
+        msg_obj = {"id": msg_id, "text": None, "photo": None}
+
+        if message.photo:
+            msg_obj["photo"] = message.photo.file_id
+            msg_obj["text"] = message.caption.html if message.caption else ""
+            try:
+                await message.download(file_name=photo_path_for(msg_id))
+            except Exception as e:
+                print(f"Alert photo download error: {e}")
+        elif message.text:
+            msg_obj["text"] = message.text.html
+        else:
+            return await send_ui(chat_id, "<b>Unsupported format.</b> Send text or photo.", back_kb("alert_menu"))
+
+        data["alert_message"] = msg_obj
+        save_data_bg()
+        user_states.pop(uid, None)
+        await send_ui(
+            chat_id,
+            f"<b>Alert Join Message Saved!</b>\n\n{alert_menu_text(uid)}",
+            alert_menu_kb(uid)
+        )
+
     elif state == "WAITING_AUTOREPLY":
         if not message.text:
             return await send_ui(chat_id, "<b>Please send the auto-reply text.</b>", back_kb("back_main"))
@@ -1826,6 +2093,112 @@ async def send_single_msg(ub: Client, target, text: str, photo_path: str | None)
             ),
             timeout=60
         )
+
+
+# --- ALERT BROADCAST ENGINE (SENDS JOIN ALERT TO ALL DM'D USERS OF SELECTED ALTS) ---
+async def execute_alert_broadcast(
+    uid: int,
+    chat_id: int,
+    msg_id: int,
+    selected_alt_ids: list,
+    selected_alt_names: list,
+    job_state: dict
+):
+    try:
+        docs = await asyncio.to_thread(
+            lambda: list(dm_recipients_col.find({"alt_id": {"$in": selected_alt_ids}}))
+        )
+
+        targets = []
+        seen = set()
+        for d in docs:
+            t = d.get("user_id") or d.get("username")
+            if t:
+                key = str(t).lower()
+                if key not in seen:
+                    seen.add(key)
+                    targets.append(t)
+
+        if not targets:
+            return await edit_ui(
+                chat_id, msg_id,
+                "<b>ALERT BROADCAST</b>\n\n"
+                f"<b>Selected Alts:</b> {html.escape(', '.join(selected_alt_names))}\n"
+                "<b>Result:</b> Selected alts se abhi tak kisi ko DM nahi bheja gaya hai (0 recipients found).",
+                main_menu_kb()
+            )
+
+        alert_msg = copy.deepcopy(data.get("alert_message") or {})
+        photo_path = await ensure_photo(alert_msg) if alert_msg.get("photo") else None
+        raw_text = alert_msg.get("text") or ""
+        clean_text = format_text(raw_text, is_premium=False)
+
+        total = len(targets)
+        sent = 0
+        failed = 0
+        last_ui = time.monotonic()
+
+        for idx, target in enumerate(targets, start=1):
+            if job_state["stop"]:
+                break
+
+            try:
+                if photo_path and os.path.exists(photo_path):
+                    await dm_bot.send_photo(
+                        target,
+                        photo_path,
+                        caption=clean_text,
+                        parse_mode=enums.ParseMode.HTML
+                    )
+                elif clean_text:
+                    await dm_bot.send_message(
+                        target,
+                        clean_text,
+                        parse_mode=enums.ParseMode.HTML,
+                        disable_web_page_preview=True
+                    )
+                sent += 1
+            except FloodWait as e:
+                inc_stat("floodwaits")
+                await sleep_with_stop(min(e.value + 1, 60), job_state)
+                try:
+                    if photo_path and os.path.exists(photo_path):
+                        await dm_bot.send_photo(target, photo_path, caption=clean_text, parse_mode=enums.ParseMode.HTML)
+                    else:
+                        await dm_bot.send_message(target, clean_text, parse_mode=enums.ParseMode.HTML, disable_web_page_preview=True)
+                    sent += 1
+                except Exception:
+                    failed += 1
+            except Exception:
+                failed += 1
+
+            now = time.monotonic()
+            if now - last_ui >= 2.5 or idx == total:
+                last_ui = now
+                await edit_ui(
+                    chat_id, msg_id,
+                    "<b>SENDING ALERT BROADCAST...</b>\n\n"
+                    f"<b>Selected Alts:</b> {html.escape(', '.join(selected_alt_names))}\n"
+                    f"<b>Progress:</b> <code>{idx}/{total}</code>\n"
+                    f"<b>Sent:</b> <code>{sent}</code> | <b>Failed/Blocked:</b> <code>{failed}</code>",
+                    stop_alert_kb(uid)
+                )
+
+            await sleep_with_stop(0.35, job_state)
+
+        status_title = "ALERT BROADCAST STOPPED" if job_state["stop"] else "ALERT BROADCAST COMPLETED"
+        record_event(f"Alert sent to {sent}/{total} DM'd users")
+        await edit_ui(
+            chat_id, msg_id,
+            f"<b>{status_title}</b>\n\n"
+            f"<b>Selected Alts:</b> {html.escape(', '.join(selected_alt_names))}\n"
+            f"<b>Total DM'd Users Checked:</b> <code>{total}</code>\n"
+            f"<b>Alert Delivered:</b> <code>{sent}</code>\n"
+            f"<b>Failed / Not Started Bot:</b> <code>{failed}</code>",
+            main_menu_kb()
+        )
+    finally:
+        alert_running_jobs.pop(uid, None)
 
 
 # --- 1. SPECIAL MONITOR ALT WORKER (NO DMs — ONLY CHECKS & QUEUES TO DB) ---
@@ -2011,7 +2384,10 @@ async def monitor_watcher_worker():
                         continue
 
                     # 6. Passed all checks -> Save to DB Queue for Sender Alts
-                    mark_monitor_user(target_id, "queued", "ready_for_dm", alt_id, group_uname, target_uname, target_name)
+                    mark_monitor_user(
+                        target_id, "queued", "ready_for_dm", alt_id, group_uname,
+                        target_uname, target_name, sent_msg_ids=[]
+                    )
                     inc_stat("monitor_queued")
                     record_event(f"Queued @{target_uname} from @{group_uname}")
 
@@ -2028,7 +2404,7 @@ async def monitor_watcher_worker():
             await sleep_monitor(10)
 
 
-# --- 2. PER-ALT TIMER SENDER WORKER ---
+# --- 2. PER-ALT TIMER SENDER WORKER (FULL MULTI-MESSAGE + PARTIAL RETRY) ---
 async def auto_dm_sender_worker():
     global monitor_no_msg_warned
     rr_index = 0
@@ -2069,21 +2445,21 @@ async def auto_dm_sender_worker():
                         earliest_ready = ready_at
 
             if not chosen_ub:
-                # All sender alts are currently waiting on their personal timers
                 wait_rem = max(2.0, min((earliest_ready - now_mono) if earliest_ready else 10.0, 15.0))
                 await sleep_monitor(wait_rem)
                 continue
 
-            # Fetch oldest queued user from DB
+            # Fetch oldest queued user from DB (includes partial-sent users ready for retry)
             doc = await asyncio.to_thread(_fetch_next_queued_user_sync)
             if not doc:
-                await sleep_monitor(8)
+                await sleep_monitor(6)
                 continue
 
             target_id = int(doc["_id"])
             target_uname = doc.get("username") or ""
             target_name = doc.get("first_name") or target_uname or str(target_id)
             group_uname = doc.get("group") or ""
+            sent_msg_ids = list(doc.get("sent_msg_ids") or [])
             dm_target = target_uname if target_uname else target_id
 
             alt_name = chosen_ub.me.first_name if chosen_ub.me and chosen_ub.me.first_name else "SenderAlt"
@@ -2096,7 +2472,7 @@ async def auto_dm_sender_worker():
                 p_path = await ensure_photo(m) if m.get("photo") else None
                 txt = format_text(m.get("text") or "", is_prem)
                 if txt or (p_path and os.path.exists(p_path)):
-                    prepared.append({"text": txt, "photo_path": p_path})
+                    prepared.append({"id": m["id"], "text": txt, "photo_path": p_path})
 
             if not prepared:
                 await sleep_monitor(20)
@@ -2106,20 +2482,30 @@ async def auto_dm_sender_worker():
                 # Typing action for human-like behavior
                 try:
                     await chosen_ub.send_chat_action(dm_target, enums.ChatAction.TYPING)
-                    await sleep_monitor(random.uniform(2.0, 4.0))
+                    await sleep_monitor(random.uniform(1.5, 3.0))
                 except FATAL_ACCOUNT_ERRORS + (PeerFlood, FloodWait) + PERMANENT_ERRORS:
                     raise
                 except Exception:
                     pass
 
-                sent_count = 0
                 for m_idx, pm in enumerate(prepared, start=1):
                     if not data["monitor_running"] or chosen_ub not in active_userbots:
                         break
+
+                    # Skip already delivered messages on retry
+                    if pm["id"] in sent_msg_ids:
+                        continue
+
                     for attempt in range(1, 3):
                         try:
                             await send_single_msg(chosen_ub, dm_target, pm["text"], pm["photo_path"])
-                            sent_count += 1
+                            sent_msg_ids.append(pm["id"])
+                            # Save partial progress immediately so next retry resumes from next message
+                            mark_monitor_user(
+                                target_id, "queued", f"partial_{len(sent_msg_ids)}/{len(prepared)}",
+                                alt_id, group_uname, target_uname, target_name,
+                                sent_msg_ids=sent_msg_ids, requeue_delay=15.0
+                            )
                             break
                         except FATAL_ACCOUNT_ERRORS + (PeerFlood, FloodWait) + PERMANENT_ERRORS:
                             raise
@@ -2128,45 +2514,68 @@ async def auto_dm_sender_worker():
                                 await sleep_monitor(2.5)
                                 continue
                             raise
+
                     if m_idx < len(prepared):
                         await sleep_monitor(random.uniform(1.0, 2.0))
 
-                if sent_count == len(prepared):
-                    mark_monitor_user(target_id, "dm_sent", "ok", alt_id, group_uname, target_uname, target_name)
+                all_sent = all(pm["id"] in sent_msg_ids for pm in prepared)
+                if all_sent:
+                    mark_monitor_user(
+                        target_id, "dm_sent", "ok", alt_id, group_uname,
+                        target_uname, target_name, sent_msg_ids=sent_msg_ids
+                    )
+                    record_dm_recipient(alt_id, alt_name, user_id=target_id, username=target_uname, source="auto")
                     inc_stat("monitor_dm_sent")
                     inc_alt_dm(alt_id, alt_name, "sent")
 
-                    # Start THIS alt's personal cooldown timer (other alts can send immediately)
+                    # Start THIS alt's personal cooldown timer
                     mn = float(data.get("dm_min_delay", DEFAULT_DM_MIN_DELAY))
                     mx = float(data.get("dm_max_delay", DEFAULT_DM_MAX_DELAY))
                     wait_s = random.uniform(mn, max(mn, mx))
                     alt_cooldowns[chosen_sk] = time.monotonic() + wait_s
 
-                    record_event(f"DM Sent @{target_uname or target_id} via {alt_name} (next in {round(wait_s/60, 1)}m)")
+                    record_event(
+                        f"Full DM ({len(prepared)} msgs) @{target_uname or target_id} via {alt_name} "
+                        f"(next in {round(wait_s/60, 1)}m)"
+                    )
                     await sleep_monitor(random.uniform(2.0, 4.0))
+                else:
+                    # Keep in queue so remaining messages get sent next cycle
+                    mark_monitor_user(
+                        target_id, "queued", f"pending_{len(sent_msg_ids)}/{len(prepared)}",
+                        alt_id, group_uname, target_uname, target_name,
+                        sent_msg_ids=sent_msg_ids, requeue_delay=10.0
+                    )
 
             except FATAL_ACCOUNT_ERRORS as e:
                 await handle_dead_alt(chosen_ub, type(e).__name__)
 
             except PeerFlood:
-                inc_stat("monitor_dm_failed")
-                inc_alt_dm(alt_id, alt_name, "failed")
-                alt_cooldowns[chosen_sk] = time.monotonic() + 1800  # 30-min cooldown
-                record_event(f"PeerFlood 30m cooldown on {alt_name}", push_log=False)
-                await send_alert(
-                    f"<b>PeerFlood Cooldown (30m):</b> <b>{html.escape(alt_name)}</b> "
-                    "hit Telegram DM limit. Switching to next alt."
+                # Keep user queued (including partial progress) and softly rotate to next alt
+                mark_monitor_user(
+                    target_id, "queued", "peerflood_retry", alt_id, group_uname,
+                    target_uname, target_name, sent_msg_ids=sent_msg_ids, requeue_delay=10.0
                 )
+                cooldown = 1800 if STRICT_PEER_FLOOD_COOLDOWN else random.uniform(45, 90)
+                alt_cooldowns[chosen_sk] = time.monotonic() + cooldown
+                record_event(f"PeerFlood soft-rotate ({int(cooldown)}s) on {alt_name}", push_log=False)
 
             except FloodWait as e:
                 inc_stat("floodwaits")
                 wait_sec = e.value
-                alt_cooldowns[chosen_sk] = time.monotonic() + min(wait_sec + 5, 3600)
+                mark_monitor_user(
+                    target_id, "queued", f"floodwait_{wait_sec}s", alt_id, group_uname,
+                    target_uname, target_name, sent_msg_ids=sent_msg_ids, requeue_delay=5.0
+                )
+                alt_cooldowns[chosen_sk] = time.monotonic() + min(wait_sec + 5, 600)
                 record_event(f"Sender FloodWait {wait_sec}s on {alt_name}")
 
             except PERMANENT_ERRORS as e:
                 err_name = type(e).__name__
-                mark_monitor_user(target_id, "failed_perm", err_name, alt_id, group_uname, target_uname, target_name)
+                mark_monitor_user(
+                    target_id, "failed_perm", err_name, alt_id, group_uname,
+                    target_uname, target_name, sent_msg_ids=sent_msg_ids
+                )
                 inc_stat("monitor_dm_failed")
                 inc_alt_dm(alt_id, alt_name, "failed")
                 record_event(f"DM PermFail @{target_uname or target_id}: {err_name}")
@@ -2174,14 +2583,21 @@ async def auto_dm_sender_worker():
             except Exception as e:
                 err_name = type(e).__name__
                 prev_cnt = monitor_temp_fails.get(target_id, (0, 0))[0] + 1
-                if prev_cnt >= 3:
-                    mark_monitor_user(target_id, "failed_max", err_name, alt_id, group_uname, target_uname, target_name)
+                if prev_cnt >= 5:
+                    mark_monitor_user(
+                        target_id, "failed_max", err_name, alt_id, group_uname,
+                        target_uname, target_name, sent_msg_ids=sent_msg_ids
+                    )
+                    inc_stat("monitor_dm_failed")
+                    inc_alt_dm(alt_id, alt_name, "failed")
                 else:
-                    monitor_temp_fails[target_id] = (prev_cnt, time.monotonic() + 300)
-                inc_stat("monitor_dm_failed")
-                inc_alt_dm(alt_id, alt_name, "failed")
-                record_event(f"DM TempErr @{target_uname or target_id}: {err_name}")
-                await sleep_monitor(5)
+                    monitor_temp_fails[target_id] = (prev_cnt, time.monotonic() + 60)
+                    mark_monitor_user(
+                        target_id, "queued", f"retry_{prev_cnt}_{err_name}", alt_id, group_uname,
+                        target_uname, target_name, sent_msg_ids=sent_msg_ids, requeue_delay=20.0
+                    )
+                record_event(f"DM Retry ({prev_cnt}/5) @{target_uname or target_id}: {err_name}")
+                await sleep_monitor(4)
 
         except asyncio.CancelledError:
             break
@@ -2247,6 +2663,8 @@ async def execute_single_account_dm(
     is_retry: bool
 ):
     is_prem = bool(getattr(ub.me, "is_premium", False))
+    alt_id = ub.me.id if ub.me else 0
+    alt_raw_name = ub.me.first_name if ub.me and ub.me.first_name else "Account"
     total = len(targets)
 
     msg_snapshot = copy.deepcopy(data["messages"])
@@ -2267,6 +2685,7 @@ async def execute_single_account_dm(
     limited_reason = None
     dead_sample = []
     retry_sample = []
+    peerflood_hits = 0
 
     last_ui_time = time.monotonic()
     last_ui_done = 0
@@ -2327,6 +2746,7 @@ async def execute_single_account_dm(
                         msgs_sent_total += 1
                         inc_stat("manual_dm_msgs_sent")
                         dirty_since_save += 1
+                        peerflood_hits = 0
                         break
 
                     except FATAL_ACCOUNT_ERRORS as e:
@@ -2354,9 +2774,14 @@ async def execute_single_account_dm(
                         break
 
                     except PeerFlood:
+                        peerflood_hits += 1
+                        if not STRICT_PEER_FLOOD_COOLDOWN and peerflood_hits < 3 and attempt < 3:
+                            await update_progress(force=True, extra_line=f"Temporary Telegram throttle on @{username}, cooling 25s & retrying...")
+                            await sleep_with_stop(25, job_state)
+                            continue
                         reason = f"PeerFlood at Msg #{msg_idx}"
                         data["pending_job"]["last_errors"][username] = reason
-                        limited_reason = "PeerFlood (Account temporarily limited by Telegram)"
+                        limited_reason = "PeerFlood (Saved to Pending — use Retry Unsent or switch alt)"
                         retry_sample.append(f"@{username} ({reason})")
                         stop_all = True
                         break
@@ -2407,6 +2832,7 @@ async def execute_single_account_dm(
             else:
                 completed += 1
                 inc_stat("manual_dm_users")
+                record_dm_recipient(alt_id, alt_raw_name, username=username, source="manual")
                 remove_from_pending(username)
                 dirty_since_save += 1
 
