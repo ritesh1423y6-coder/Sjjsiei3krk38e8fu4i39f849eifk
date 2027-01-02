@@ -85,7 +85,7 @@ PERMANENT_ERRORS = (
 API_ID = 32598458
 API_HASH = "80a50d56d73c6e2a6d3174c7d9edadc3"
 
-BOT_TOKEN = "8941105801:AAE-ypc2knGl3fQ9CwtwsLiNUCRP1D1F_L4"  # Apna DM Bot token yahan daalein
+BOT_TOKEN = "8941105801:AAH4g6LfkCIS53kdhpP23wV7X9u2w3AA6OE"  # Apna DM Bot token yahan daalein
 
 OWNER_IDS = [8798465416, 8686340235]  # Primary Owners
 
