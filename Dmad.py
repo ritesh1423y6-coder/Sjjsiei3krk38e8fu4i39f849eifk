@@ -150,6 +150,7 @@ db = mongo_client["dm_bot_db"]
 config_col = db["dm_config"]
 monitor_users_col = db["monitor_users"]
 dm_recipients_col = db["dm_recipients"]
+dm_funnel_col = db["dm_funnel"]
 
 
 def new_daily_stats():
@@ -539,6 +540,152 @@ async def alert_worker():
             print(f"Alert Worker Error: {e}")
         finally:
             alert_queue.task_done()
+
+
+async def funnel_followup_worker():
+    """
+    1) Jin users ne 'hy' ka reply diya -> 5-10 min baad sabhi Set Messages bhejega.
+    2) Jin users ne 24 hrs+ tak reply nahi diya -> '??' bhejega aur Admin ko update karega.
+    """
+    while True:
+        try:
+            now_ts = time.time()
+
+            # --- A. SEND SET MESSAGES (5-10 MIN AFTER REPLY) ---
+            due_replies = await asyncio.to_thread(
+                lambda: list(dm_funnel_col.find({
+                    "stage": "reply_received",
+                    "send_main_at": {"$lte": now_ts}
+                }).limit(15))
+            )
+
+            for doc in due_replies:
+                ub = find_userbot_by_key(doc.get("alt_key"))
+                if not ub or ub not in active_userbots:
+                    continue
+                if not data["messages"]:
+                    continue
+
+                target = doc.get("username") or doc["user_id"]
+                alt_id = ub.me.id if ub.me else doc["alt_id"]
+                alt_name = (ub.me.first_name or "Alt") if ub.me else doc.get("alt_name", "Alt")
+                is_prem = bool(getattr(ub.me, "is_premium", False))
+
+                msg_snapshot = copy.deepcopy(data["messages"])
+                prepared = []
+                for m in msg_snapshot:
+                    p_path = await ensure_photo(m) if m.get("photo") else None
+                    txt = format_text(m.get("text") or "", is_prem)
+                    if txt or (p_path and os.path.exists(p_path)):
+                        prepared.append({"text": txt, "photo_path": p_path})
+
+                if not prepared:
+                    continue
+
+                try:
+                    try:
+                        await ub.send_chat_action(target, enums.ChatAction.TYPING)
+                        await asyncio.sleep(random.uniform(1.5, 2.5))
+                    except Exception:
+                        pass
+
+                    for idx, pm in enumerate(prepared, start=1):
+                        await send_single_msg(ub, target, pm["text"], pm["photo_path"])
+                        if idx < len(prepared):
+                            await asyncio.sleep(random.uniform(1.0, 2.0))
+
+                    await asyncio.to_thread(
+                        lambda d_id=doc["_id"]: dm_funnel_col.update_one(
+                            {"_id": d_id},
+                            {"$set": {"stage": "main_sent", "main_sent_at": time.time()}}
+                        )
+                    )
+                    record_dm_recipient(
+                        alt_id, alt_name,
+                        user_id=doc["user_id"],
+                        username=doc.get("username", ""),
+                        source="auto"
+                    )
+                    record_event(f"Main msgs ({len(prepared)}) sent to @{target} via {alt_name}")
+
+                except UserIsBlocked:
+                    await delete_chat_both_sides(ub, target)
+                    await asyncio.to_thread(
+                        lambda d_id=doc["_id"]: dm_funnel_col.update_one(
+                            {"_id": d_id}, {"$set": {"stage": "blocked"}}
+                        )
+                    )
+                except FATAL_ACCOUNT_ERRORS as e:
+                    await handle_dead_alt(ub, type(e).__name__)
+                except FloodWait as e:
+                    inc_stat("floodwaits")
+                    await asyncio.sleep(min(e.value + 2, 120))
+                except Exception as e:
+                    record_event(f"Main msg err @{target}: {type(e).__name__}")
+
+                await asyncio.sleep(random.uniform(2.0, 4.0))
+
+            # --- B. 24 HOURS+ NO REPLY -> SEND "??" & NOTIFY ADMIN ---
+            cutoff_24h = now_ts - 86400  # 24 hours in seconds
+            no_reply_docs = await asyncio.to_thread(
+                lambda: list(dm_funnel_col.find({
+                    "stage": "hy_sent",
+                    "hy_sent_at": {"$lte": cutoff_24h}
+                }).limit(25))
+            )
+
+            nudged_list = []
+            for doc in no_reply_docs:
+                ub = find_userbot_by_key(doc.get("alt_key"))
+                if not ub or ub not in active_userbots:
+                    continue
+
+                target = doc.get("username") or doc["user_id"]
+                alt_name = (ub.me.first_name or "Alt") if ub.me else doc.get("alt_name", "Alt")
+
+                try:
+                    await send_single_msg(ub, target, "??", None)
+                    await asyncio.to_thread(
+                        lambda d_id=doc["_id"]: dm_funnel_col.update_one(
+                            {"_id": d_id},
+                            {"$set": {"stage": "nudge_sent", "nudge_sent_at": time.time()}}
+                        )
+                    )
+                    nudged_list.append(f"@{target} ({alt_name})")
+                    record_event(f"24h No-Reply -> Sent '??' to @{target} via {alt_name}")
+
+                except UserIsBlocked:
+                    await delete_chat_both_sides(ub, target)
+                    await asyncio.to_thread(
+                        lambda d_id=doc["_id"]: dm_funnel_col.update_one(
+                            {"_id": d_id}, {"$set": {"stage": "blocked"}}
+                        )
+                    )
+                except FATAL_ACCOUNT_ERRORS as e:
+                    await handle_dead_alt(ub, type(e).__name__)
+                except FloodWait as e:
+                    inc_stat("floodwaits")
+                    await asyncio.sleep(min(e.value + 2, 120))
+                    break
+                except Exception as e:
+                    record_event(f"Nudge err @{target}: {type(e).__name__}")
+
+                await asyncio.sleep(random.uniform(2.5, 5.0))
+
+            # Admin / Owners ko update bhejo
+            if nudged_list:
+                preview = "\n".join(f"• {html.escape(x)}" for x in nudged_list[:15])
+                more = f"\n...and {len(nudged_list) - 15} more" if len(nudged_list) > 15 else ""
+                await notify_owners(
+                    f"<b>24H NO-REPLY AUTO FOLLOW-UP ('??')</b>\n\n"
+                    f"<b>Total Users Nudged:</b> <code>{len(nudged_list)}</code>\n"
+                    f"{preview}{more}"
+                )
+
+        except Exception as e:
+            print(f"Funnel Worker Error: {type(e).__name__}: {e}")
+
+        await asyncio.sleep(30)
 
 
 def mark_monitor_user(
@@ -2685,18 +2832,6 @@ async def auto_dm_sender_worker():
                 record_event(f"Deleted chat (LONG_AGO) @{target_uname or target_id}")
                 continue
 
-            msg_snapshot = copy.deepcopy(data["messages"])
-            prepared = []
-            for m in msg_snapshot:
-                p_path = await ensure_photo(m) if m.get("photo") else None
-                txt = format_text(m.get("text") or "", is_prem)
-                if txt or (p_path and os.path.exists(p_path)):
-                    prepared.append({"id": m["id"], "text": txt, "photo_path": p_path})
-
-            if not prepared:
-                await sleep_monitor(20)
-                continue
-
             try:
                 try:
                     await chosen_ub.send_chat_action(dm_target, enums.ChatAction.TYPING)
@@ -2706,59 +2841,47 @@ async def auto_dm_sender_worker():
                 except Exception:
                     pass
 
-                for m_idx, pm in enumerate(prepared, start=1):
-                    if not data["monitor_running"] or chosen_ub not in active_userbots:
-                        break
-                    if pm["id"] in sent_msg_ids:
-                        continue
+                # Step 1: Pehle sirf "hy" bhejo
+                await send_single_msg(chosen_ub, dm_target, "hy", None)
 
-                    for attempt in range(1, 3):
-                        try:
-                            await send_single_msg(chosen_ub, dm_target, pm["text"], pm["photo_path"])
-                            sent_msg_ids.append(pm["id"])
-                            mark_monitor_user(
-                                target_id, "queued", f"partial_{len(sent_msg_ids)}/{len(prepared)}",
-                                alt_id, group_uname, target_uname, target_name,
-                                sent_msg_ids=sent_msg_ids, requeue_delay=15.0
-                            )
-                            break
-                        except FATAL_ACCOUNT_ERRORS + (PeerFlood, FloodWait) + PERMANENT_ERRORS:
-                            raise
-                        except (asyncio.TimeoutError, OSError, ConnectionError, RPCError):
-                            if attempt < 2:
-                                await sleep_monitor(2.5)
-                                continue
-                            raise
+                mark_monitor_user(
+                    target_id, "dm_sent", "hy_sent", alt_id, group_uname,
+                    target_uname, target_name, sent_msg_ids=["hy"]
+                )
 
-                    if m_idx < len(prepared):
-                        await sleep_monitor(random.uniform(1.0, 2.0))
-
-                all_sent = all(pm["id"] in sent_msg_ids for pm in prepared)
-                if all_sent:
-                    mark_monitor_user(
-                        target_id, "dm_sent", "ok", alt_id, group_uname,
-                        target_uname, target_name, sent_msg_ids=sent_msg_ids
+                # Funnel DB me save karo (reply ka wait karne ke liye)
+                funnel_doc = {
+                    "_id": f"{alt_id}_{target_id}",
+                    "alt_id": int(alt_id),
+                    "alt_key": chosen_sk,
+                    "alt_name": alt_name,
+                    "user_id": int(target_id),
+                    "username": target_uname,
+                    "group": group_uname,
+                    "stage": "hy_sent",
+                    "hy_sent_at": time.time(),
+                    "send_main_at": None,
+                    "nudge_sent_at": None
+                }
+                await asyncio.to_thread(
+                    lambda d=funnel_doc: dm_funnel_col.update_one(
+                        {"_id": d["_id"]}, {"$set": d}, upsert=True
                     )
-                    record_dm_recipient(alt_id, alt_name, user_id=target_id, username=target_uname, source="auto")
-                    inc_stat("monitor_dm_sent")
-                    inc_alt_dm(alt_id, alt_name, "sent")
+                )
 
-                    mn = float(data.get("dm_min_delay", DEFAULT_DM_MIN_DELAY))
-                    mx = float(data.get("dm_max_delay", DEFAULT_DM_MAX_DELAY))
-                    wait_s = random.uniform(mn, max(mn, mx))
-                    alt_cooldowns[chosen_sk] = time.monotonic() + wait_s
+                inc_stat("monitor_dm_sent")
+                inc_alt_dm(alt_id, alt_name, "sent")
 
-                    record_event(
-                        f"Full DM ({len(prepared)} msgs) @{target_uname or target_id} via {alt_name} "
-                        f"(next in {round(wait_s/60, 1)}m)"
-                    )
-                    await sleep_monitor(random.uniform(2.0, 4.0))
-                else:
-                    mark_monitor_user(
-                        target_id, "queued", f"pending_{len(sent_msg_ids)}/{len(prepared)}",
-                        alt_id, group_uname, target_uname, target_name,
-                        sent_msg_ids=sent_msg_ids, requeue_delay=10.0
-                    )
+                mn = float(data.get("dm_min_delay", DEFAULT_DM_MIN_DELAY))
+                mx = float(data.get("dm_max_delay", DEFAULT_DM_MAX_DELAY))
+                wait_s = random.uniform(mn, max(mn, mx))
+                alt_cooldowns[chosen_sk] = time.monotonic() + wait_s
+
+                record_event(
+                    f"Sent 'hy' to @{target_uname or target_id} via {alt_name} "
+                    f"(next in {round(wait_s/60, 1)}m)"
+                )
+                await sleep_monitor(random.uniform(2.0, 4.0))
 
             except FATAL_ACCOUNT_ERRORS as e:
                 await handle_dead_alt(chosen_ub, type(e).__name__)
@@ -3195,6 +3318,34 @@ async def start_userbot(session_string: str):
         if msg.from_user.is_bot:
             return
 
+        # 1.5 Check if user replied to "hy" or "??" -> schedule main messages in 5-10 mins
+        alt_id = c.me.id if c.me else 0
+        funnel_id = f"{alt_id}_{msg.from_user.id}"
+        funnel_doc = await asyncio.to_thread(
+            lambda: dm_funnel_col.find_one({
+                "_id": funnel_id,
+                "stage": {"$in": ["hy_sent", "nudge_sent"]}
+            })
+        )
+        if funnel_doc:
+            delay_sec = random.uniform(300, 600)  # 5 to 10 minutes
+            send_at = time.time() + delay_sec
+            await asyncio.to_thread(
+                lambda: dm_funnel_col.update_one(
+                    {"_id": funnel_id},
+                    {"$set": {
+                        "stage": "reply_received",
+                        "replied_at": time.time(),
+                        "send_main_at": send_at
+                    }}
+                )
+            )
+            uname = msg.from_user.username or str(msg.from_user.id)
+            record_event(
+                f"Reply from @{uname} on {c.me.first_name or 'Alt'} -> Main msgs in {round(delay_sec/60, 1)}m"
+            )
+            return
+
         # 2. Normal Auto-Reply
         if data.get("auto_reply"):
             try:
@@ -3228,6 +3379,7 @@ async def start_userbot(session_string: str):
 async def main():
     print("Starting DM Bot...")
     asyncio.create_task(alert_worker())
+    asyncio.create_task(funnel_followup_worker())
     await dm_bot.start()
 
     me = await dm_bot.get_me()
